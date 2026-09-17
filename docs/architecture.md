@@ -138,6 +138,7 @@ SQLite 資料庫位於 `/data/mesh-node-mcp.db`（WAL 模式）。服務共用�
 
 - 所有閘道節點收到的 `meshtastic.receive.text` 事件由 `MessageRecorder` 經記憶體佇列寫入資料庫，事件回呼不直接存取資料庫。
 - 節點在 client 重新連線時會重送暫存的訊息；以（閘道節點、發送節點、封包 id）的唯一索引去除重複。
+- 收到訊息的時間採用服務收到事件的時間，不採用封包的 `rxTime`。`rxTime` 來自節點時鐘，實測可能落後數秒，未校時的節點甚至為 0；與送出訊息使用的服務時鐘混用會使排序錯亂。代價是服務停機期間節點暫存、重新連線後才收到的訊息，時間會記為服務收到的時刻。
 - 發送訊息時固定要求 ACK（`wantAck`），由韌體負責重送。`AckTracker` 監聽 `meshtastic.receive.routing` 事件，依 `requestId` 對應送出的封包，並短暫保留結果，避免 ACK 早於等待開始而遺失。
 - 送達狀態：閘道節點自身回報的無錯誤 routing 表示已聽到鄰居轉發（`relayed`）；來自目的節點的 routing 表示已送達（`delivered`）；帶有錯誤原因者為 `failed`；逾時未收到為 `no_ack`。廣播訊息以 `relayed` 為最終狀態。
 - 訊息文字上限為 200 bytes（UTF-8）。

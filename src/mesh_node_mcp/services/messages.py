@@ -179,7 +179,7 @@ class MessageRecorder:
     def on_event(self, event: MeshEvent) -> None:
         if event.topic != TOPIC_TEXT:
             return
-        record = incoming_record(event.gateway_id, event.data.get("packet") or {})
+        record = incoming_record(event.gateway_id, event.data.get("packet") or {}, int(time.time()))
         if record is None:
             return
         try:
@@ -196,7 +196,15 @@ class MessageRecorder:
                     logger.exception("failed to store message from %s", record.gateway_id)
 
 
-def incoming_record(gateway_id: str, packet: dict[str, Any]) -> MessageRecord | None:
+def incoming_record(
+    gateway_id: str, packet: dict[str, Any], received_at: int
+) -> MessageRecord | None:
+    """Build a record for a received text packet.
+
+    The time is when this service received the packet, not the packet's rxTime:
+    rxTime comes from the node's clock, which is often seconds off or unset, and
+    mixing it with the service clock used for sent messages breaks ordering.
+    """
     decoded = packet.get("decoded") or {}
     text = decoded.get("text")
     if not isinstance(text, str) or "from" not in packet or "to" not in packet:
@@ -209,7 +217,7 @@ def incoming_record(gateway_id: str, packet: dict[str, Any]) -> MessageRecord | 
         to_num=int(packet["to"]),
         channel_index=int(packet.get("channel", 0)),
         text=text,
-        time=int(packet.get("rxTime") or time.time()),
+        time=received_at,
         rx_snr=packet.get("rxSnr"),
         rx_rssi=packet.get("rxRssi"),
         hop_start=packet.get("hopStart"),

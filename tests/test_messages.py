@@ -279,3 +279,33 @@ def test_list_messages_filters() -> None:
     assert result["channel"] == ["ch1"]
     assert sorted(result["node"]) == sorted(result["hex"]) == ["ch0", "ch1"]
     assert result["out"] == []
+
+
+def test_received_messages_use_service_clock_not_node_clock() -> None:
+    from mesh_node_mcp.services.messages import incoming_record
+
+    packet = text_event(9, "late clock", rxTime=NOW_EPOCH - 8).data["packet"]
+    record = incoming_record("gw", packet, NOW_EPOCH)
+    assert record is not None and record.time == NOW_EPOCH
+
+    unset = text_event(10, "no clock", rxTime=0).data["packet"]
+    record = incoming_record("gw", unset, NOW_EPOCH)
+    assert record is not None and record.time == NOW_EPOCH
+
+
+def test_reply_received_after_send_is_listed_after_it() -> None:
+    iface = FakeInterface()
+    fx = fixture(iface)
+    recorder = MessageRecorder(fx.database)
+
+    async def scenario() -> list[str]:
+        await fx.service.send("gw", "ping", wait_for_ack=False)
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(recorder.run)
+            # The node's clock runs behind, so rxTime predates the send.
+            recorder.on_event(text_event(11, "pong", rxTime=NOW_EPOCH - 3600))
+            await anyio.sleep(0.2)
+            tg.cancel_scope.cancel()
+        return [m.text for m in (await fx.service.list_messages("gw")).messages]
+
+    assert anyio.run(scenario) == ["pong", "ping"]
