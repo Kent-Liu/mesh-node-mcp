@@ -80,6 +80,9 @@ class SafetyConfig(_Model):
     disabled_tools: list[str] = Field(default_factory=list)
     confirmation_ttl_seconds: int = Field(default=120, ge=10, le=3600)
     mesh_rate_limit: RateLimitConfig = Field(default_factory=RateLimitConfig)
+    # Channel URLs contain the channel keys, so the export tool exists only when
+    # the operator opts in.
+    expose_channel_keys: bool = False
 
 
 class DiscoveryConfig(_Model):

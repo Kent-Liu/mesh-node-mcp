@@ -236,7 +236,7 @@ def listed_tools(safety: SafetyConfig) -> list[Any]:
 
 
 def test_every_tool_declares_a_matching_risk_and_annotations() -> None:
-    tools = {t.name: t for t in listed_tools(SafetyConfig())}
+    tools = {t.name: t for t in listed_tools(SafetyConfig(expose_channel_keys=True))}
     assert set(tools) == {spec.name for spec in ALL_SPECS}
     for spec in ALL_SPECS:
         annotations = tools[spec.name].annotations
@@ -254,8 +254,16 @@ def test_disabled_tools_are_not_listed() -> None:
 
 def test_read_only_service_lists_only_read_tools() -> None:
     tools = listed_tools(SafetyConfig(read_only=True))
-    read_names = {spec.name for spec in ALL_SPECS if spec.risk is Risk.READ}
+    read_names = {
+        spec.name for spec in ALL_SPECS if spec.risk is Risk.READ and not spec.exposes_channel_keys
+    }
     assert {t.name for t in tools} == read_names
+
+
+def test_channel_url_export_needs_operator_opt_in() -> None:
+    assert "channel_url_export" not in [t.name for t in listed_tools(SafetyConfig())]
+    enabled = [t.name for t in listed_tools(SafetyConfig(expose_channel_keys=True))]
+    assert "channel_url_export" in enabled
 
 
 def test_unknown_disabled_tool_is_a_config_error() -> None:

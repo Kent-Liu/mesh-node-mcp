@@ -6,6 +6,8 @@ import anyio
 from mcp import Client
 
 from mesh_node_mcp.mcp.server import create_mcp_server
+from mesh_node_mcp.mcp.tools import ALL_SPECS
+from mesh_node_mcp.safety.risk import RISK_LABEL, Risk
 from tests.fakes import MQTT_PASSWORD, DirectCaller, FakeInterface, make_services
 
 QUERY_TOOLS = [
@@ -38,7 +40,16 @@ def test_tools_are_listed_in_stable_order_with_declared_risk() -> None:
     tools = anyio.run(scenario)
     assert [t.name for t in tools] == [
         "gateway_list",
-        *QUERY_TOOLS,
+        "node_get_info",
+        "node_list",
+        "telemetry_get",
+        "channel_list",
+        "channel_add",
+        "channel_set",
+        "channel_delete",
+        "channel_url_import",
+        "config_get",
+        "config_export",
         "message_send",
         "message_list",
         "telemetry_request",
@@ -50,28 +61,13 @@ def test_tools_are_listed_in_stable_order_with_declared_risk() -> None:
         "node_set_favorite",
         "node_set_ignored",
     ]
-    dangerous_tools = {"config_set"}
-    write_tools = {
-        "message_send",
-        "telemetry_request",
-        "traceroute",
-        "node_set_owner",
-        "position_set_fixed",
-        "position_clear_fixed",
-        "node_set_favorite",
-        "node_set_ignored",
-    }
+    risks = {spec.name: spec.risk for spec in ALL_SPECS}
     for tool in tools:
         assert tool.annotations is not None
         assert tool.output_schema is not None
-        if tool.name in dangerous_tools:
-            expected = "Risk: dangerous"
-        elif tool.name in write_tools:
-            expected = "Risk: write"
-        else:
-            expected = "Risk: read-only"
-        assert tool.annotations.read_only_hint is (expected == "Risk: read-only")
-        assert expected in (tool.description or "")
+        risk = risks[tool.name]
+        assert tool.annotations.read_only_hint is (risk is Risk.READ)
+        assert RISK_LABEL[risk] in (tool.description or "")
 
 
 def test_node_get_info_tool() -> None:

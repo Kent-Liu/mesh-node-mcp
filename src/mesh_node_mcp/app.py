@@ -18,6 +18,7 @@ from mesh_node_mcp.safety.confirmation import ConfirmationStore
 from mesh_node_mcp.safety.rate_limit import MeshRateLimiter
 from mesh_node_mcp.services.admin import AdminSender
 from mesh_node_mcp.services.audit import AuditLog
+from mesh_node_mcp.services.channel_admin import ChannelAdminService
 from mesh_node_mcp.services.channels import ChannelService
 from mesh_node_mcp.services.diagnostics import DiagnosticsService
 from mesh_node_mcp.services.gateways import GatewayService
@@ -68,6 +69,7 @@ async def serve(config: AppConfig) -> None:
         gateways=GatewayService(manager),
         nodes=NodeService(manager),
         channels=ChannelService(manager),
+        channel_admin=ChannelAdminService(manager, runner, admin, audit),
         node_config=NodeConfigService(manager),
         settings=NodeSettingsService(manager, manager, runner, admin),
         messages=MessageService(manager, manager, database, responses, limiter, audit),

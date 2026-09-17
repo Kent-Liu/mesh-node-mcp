@@ -33,6 +33,8 @@ safety:
   mesh_rate_limit:
     burst: 3
     per_minute: 6
+  # Allow channel_url_export, which returns channel URLs including their keys.
+  expose_channel_keys: false
 
 discovery:
   max_scan_prefix: 22

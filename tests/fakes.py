@@ -30,6 +30,7 @@ from mesh_node_mcp.safety.confirmation import ConfirmationStore
 from mesh_node_mcp.safety.rate_limit import MeshRateLimiter
 from mesh_node_mcp.services.admin import AdminSender
 from mesh_node_mcp.services.audit import AuditLog
+from mesh_node_mcp.services.channel_admin import ChannelAdminService
 from mesh_node_mcp.services.channels import ChannelService
 from mesh_node_mcp.services.diagnostics import DiagnosticsService
 from mesh_node_mcp.services.gateways import GatewayService
@@ -88,8 +89,11 @@ def build_channels() -> list[channel_pb2.Channel]:
     team.settings.psk = TEAM_PSK
     team.settings.uplink_enabled = True
     team.settings.module_settings.is_muted = True
-    unused = channel_pb2.Channel(index=2, role=channel_pb2.Channel.Role.DISABLED)
-    return [primary, team, unused]
+    # The SDK always holds all eight slots, unused ones disabled.
+    unused = [
+        channel_pb2.Channel(index=i, role=channel_pb2.Channel.Role.DISABLED) for i in range(2, 8)
+    ]
+    return [primary, team, *unused]
 
 
 def build_nodes(gateway_num: int) -> dict[str, dict[str, Any]]:
@@ -387,6 +391,9 @@ def make_fixture(
         gateways=GatewayService(source),
         nodes=NodeService(caller),
         channels=ChannelService(caller),
+        channel_admin=ChannelAdminService(
+            caller, fixture.runner, fixture.admin, AuditLog(fixture.database)
+        ),
         node_config=NodeConfigService(caller),
         settings=NodeSettingsService(caller, source, fixture.runner, fixture.admin),
         messages=fixture.service,

@@ -37,6 +37,8 @@ class ToolSpec:
     title: str
     description: str
     risk: Risk
+    # Returns channel keys; registered only when safety.expose_channel_keys is set.
+    exposes_channel_keys: bool = False
 
 
 @dataclass
@@ -70,6 +72,8 @@ class ToolRegistrar:
 
     def is_enabled(self, spec: ToolSpec) -> bool:
         if spec.name in self.safety.disabled_tools:
+            return False
+        if spec.exposes_channel_keys and not self.safety.expose_channel_keys:
             return False
         return not (self.safety.read_only and spec.risk is not Risk.READ)
 

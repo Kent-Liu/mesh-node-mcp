@@ -40,7 +40,7 @@ def test_list_channels() -> None:
     assert team.muted is True
 
     with_disabled = anyio.run(scenario, True)
-    assert [c.role for c in with_disabled.channels] == ["PRIMARY", "SECONDARY", "DISABLED"]
+    assert [c.role for c in with_disabled.channels] == ["PRIMARY", "SECONDARY"] + ["DISABLED"] * 6
 
     dumped = result.model_dump_json()
     assert TEAM_PSK.hex() not in dumped

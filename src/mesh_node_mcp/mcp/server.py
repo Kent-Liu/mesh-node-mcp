@@ -42,7 +42,7 @@ def create_mcp_server(services: Services, safety: SafetyConfig | None = None) ->
     tools = ToolRegistrar(server, safety)
     gateways.register(tools, services.gateways)
     nodes.register(tools, services.nodes)
-    channels.register(tools, services.channels)
+    channels.register(tools, services.channels, services.channel_admin)
     config.register(tools, services.node_config)
     messages.register(tools, services.messages)
     diagnostics.register(tools, services.diagnostics)
