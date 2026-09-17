@@ -14,6 +14,7 @@ dependencies = [
     "mcp>=2.2,<3",
     "meshtastic>=2.7.11,<2.8",
     "pydantic>=2.12,<3",
+    "pyserial>=3.5,<4",
     "pyyaml>=6.0.1,<7",
     "starlette>=0.48",
     "uvicorn>=0.31.1",

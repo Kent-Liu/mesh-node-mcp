@@ -22,6 +22,7 @@ from mesh_node_mcp.services.channel_admin import ChannelAdminService
 from mesh_node_mcp.services.channels import ChannelService
 from mesh_node_mcp.services.device_actions import DeviceActionService
 from mesh_node_mcp.services.diagnostics import DiagnosticsService
+from mesh_node_mcp.services.discovery import DiscoveryService
 from mesh_node_mcp.services.gateway_admin import GatewayAdminService
 from mesh_node_mcp.services.gateways import GatewayService
 from mesh_node_mcp.services.messages import MessageRecorder, MessageService
@@ -78,6 +79,7 @@ async def serve(config: AppConfig) -> None:
         device=DeviceActionService(manager, manager, runner, admin),
         messages=MessageService(manager, manager, database, responses, limiter, audit),
         diagnostics=DiagnosticsService(manager, manager, responses, limiter, audit),
+        discovery=DiscoveryService(config.discovery, manager, audit),
     )
     await services.gateway_admin.restore()
     mcp_server = create_mcp_server(services, config.safety)

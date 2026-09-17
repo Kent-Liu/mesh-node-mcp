@@ -21,7 +21,7 @@ from meshtastic.protobuf import (
 )
 from pubsub import pub
 
-from mesh_node_mcp.config import AppConfig, RateLimitConfig
+from mesh_node_mcp.config import AppConfig, DiscoveryConfig, RateLimitConfig
 from mesh_node_mcp.gateway.connection import GatewayEndpoint
 from mesh_node_mcp.gateway.events import MeshEvent
 from mesh_node_mcp.gateway.manager import GatewayManager, GatewayNotFoundError
@@ -34,6 +34,7 @@ from mesh_node_mcp.services.channel_admin import ChannelAdminService
 from mesh_node_mcp.services.channels import ChannelService
 from mesh_node_mcp.services.device_actions import DeviceActionService
 from mesh_node_mcp.services.diagnostics import DiagnosticsService
+from mesh_node_mcp.services.discovery import DiscoveryService
 from mesh_node_mcp.services.gateway_admin import GatewayAdminService
 from mesh_node_mcp.services.gateways import GatewayService
 from mesh_node_mcp.services.messages import MessageService
@@ -406,6 +407,7 @@ def make_fixture(
         device=DeviceActionService(caller, source, fixture.runner, fixture.admin),
         messages=fixture.service,
         diagnostics=fixture.diagnostics,
+        discovery=DiscoveryService(DiscoveryConfig(), source, AuditLog(fixture.database)),
     )
     return services, fixture
 

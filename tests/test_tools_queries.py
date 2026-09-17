@@ -66,6 +66,9 @@ def test_tools_are_listed_in_stable_order_with_declared_risk() -> None:
         "device_shutdown",
         "device_factory_reset",
         "device_nodedb_reset",
+        "discovery_serial_ports",
+        "discovery_serial_probe",
+        "discovery_network_scan",
     ]
     risks = {spec.name: spec.risk for spec in ALL_SPECS}
     for tool in tools:

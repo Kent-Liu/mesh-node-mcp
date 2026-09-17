@@ -37,7 +37,7 @@ mesh-node-mcp 是一個以容器形式發佈的常駐服務，透過 USB/Serial 
 | 認證 | 自行實作的 ASGI middleware | 靜態 Bearer token，可設定多組並命名 |
 | 設定 | YAML + pydantic v2 | 啟動時驗證，錯誤訊息指出欄位位置 |
 | 儲存 | SQLite（標準函式庫 `sqlite3`） | 依序套用的遷移腳本，定義於 `storage/migrations.py` |
-| Serial 偵測 | `pyserial` `serial.tools.list_ports` | 搭配內建 USB VID/PID 對照表 |
+| Serial 偵測 | `pyserial` `serial.tools.list_ports` | 搭配內建 USB VID/PID 對照表；探測時直接開啟序列埠進行握手 |
 | 網段掃描 | `asyncio` + `ipaddress` | 不依賴外部掃描工具 |
 | 日誌 | 標準函式庫 `logging` | 輸出至 stdout，可選 JSON 格式 |
 | 測試 | pytest、anyio | 以假 interface 進行單元測試；以 meshtasticd 進行整合測試 |
@@ -77,6 +77,7 @@ MCP 2026-07-28 協定版本改為無狀態設計，對本專案有以下影響�
 - 前一條 TCP 連線剛關閉時立即建立的新連線，會在握手期間被韌體重置，導致等待設定逾時。實測間隔 1 秒以上即可正常連線。
 - 因此不另外以 socket 探測主機是否可達（探測連線本身會使緊接著的正式連線失敗），改以 `TCPInterface` 子類別覆寫 `myConnect`，在同一條連線上設定連線逾時（5 秒）。
 - 重連等待時間最短 2 秒。
+- 韌體同一時間只服務一個 TCP client：新的 client 連入時，既有的 TCP 連線會被關閉（ESP32、韌體 2.7.15 實測）。SDK 的 `TCPInterface` 在寫入失敗時會自行重連，且不發出 `meshtastic.connection.lost`，因此被踢掉的一方通常會悄悄搶回連線。手機 App 或其他程式若以 Wi-Fi 連同一顆閘道節點，會與本服務互相中斷；部署文件需說明閘道節點的 TCP API 應只給本服務使用。USB/Serial 與藍牙連線不受此限制。
 
 ### 4-3 GatewayWorker
 
@@ -106,7 +107,29 @@ MCP 2026-07-28 協定版本改為無狀態設計，對本專案有以下影響�
 - 連線完成後讀取節點編號（node num）：若與其他已連線閘道節點重複（例如同一顆節點同時以 Serial 與 TCP 加入），拒絕後加入者。
 - 同一序列埠路徑不可被兩個閘道節點使用；探索工具（DSC-2）也不可對使用中的序列埠握手。
 
-### 4-6 多閘道節點的資源考量
+### 4-6 節點探索
+
+探索只回報結果，不自動加入閘道節點（DSC-5）；結果附上可直接用於 `gateway_add` 的參數。已被閘道節點使用的序列埠或 TCP 位址一律不連線，TCP 閘道節點的主機名稱先解析成 IPv4 位址再比對。
+
+身分握手（`discovery/handshake.py`）：
+
+- 完整建立 SDK interface 會下載整個 NodeDB（實測 200 個節點的 NodeDB 需數秒以上），探索只需要節點身分，因此直接實作 stream API 的最小握手：訊框為 `0x94 0xC3`、兩位元組長度與 protobuf。
+- 以 `want_config_id` 69420 要求設定，韌體收到此值時不傳送其他節點的 NodeDB 項目。取得 `my_info`、節點自身的 `node_info` 與 `metadata` 後即送出 `disconnect` 並關閉連線，不等待其餘設定。實測 TCP 約 0.3 秒可識別節點。
+- 序列埠連線上夾雜節點的除錯日誌文字，解碼器略過訊框以外的位元組。
+
+網段掃描（`discovery/network_scan.py`，DSC-3、DSC-4）：
+
+- 僅接受 IPv4 私有網段（10/8、172.16/12、192.168/16），範圍不得大於 `discovery.max_scan_prefix`（預設 /22），並行數與連線逾時依 `discovery` 設定。
+- 每個位址只建立一條連線，連線成功就在同一條連線上握手，避免 4-2 所述「剛關閉又立即連線會被重置」的問題。
+- 依 4-2 的單一 TCP client 限制，識別節點時會中斷該節點現有的 TCP client，因此掃描列為 `write` 風險並寫入稽核紀錄。實測一個 /24（254 個位址）約 6 秒完成。
+- 連接埠有回應但未完成握手的位址列於 `other_open_addresses`。
+
+序列埠（`discovery/serial_ports.py`，DSC-1、DSC-2）：
+
+- 列出序列埠只讀取作業系統提供的資訊，不開啟序列埠；依 USB VID/PID 標示常見於 Meshtastic 板子的介面（`discovery/usb_ids.py`），並對應 `/dev/serial/by-id` 穩定路徑。USB-UART 晶片是通用零件，標示只代表值得探測。
+- 探測時放開 DTR、RTS 並清除 HUPCL 後才開啟，以降低 ESP32 板子被重置的機率；部分 USB 橋接晶片仍可能觸發重置，因此只探測 Agent 明確指定的序列埠，列為 `write` 風險並寫入稽核紀錄。
+
+### 4-7 多閘道節點的資源考量
 
 - 每個閘道節點包含一條 worker 執行緒與一條 SDK 讀取執行緒，並在記憶體中保存該節點的 NodeDB。
 - 規劃規模為單一容器數個至數十個閘道節點。
@@ -309,12 +332,14 @@ logging:
 │   │   ├── events.py            # pubsub 事件橋接
 │   │   └── firmware.py          # 韌體版本判斷
 │   ├── discovery/
-│   │   ├── serial_ports.py
-│   │   ├── network_scan.py
-│   │   └── usb_ids.py
+│   │   ├── handshake.py         # stream API 最小握手，只讀取節點身分
+│   │   ├── serial_ports.py      # 列出與探測序列埠
+│   │   ├── network_scan.py      # 私有網段 TCP 掃描
+│   │   └── usb_ids.py           # 常見 Meshtastic 板子的 USB ID
 │   ├── services/
 │   │   ├── audit.py             # 稽核紀錄
 │   │   ├── diagnostics.py       # telemetry 請求與 traceroute
+│   │   ├── discovery.py         # 探索結果、使用中檢查與稽核
 │   │   ├── responses.py         # 依 requestId 對應 ACK 與回應
 │   │   ├── operations.py        # 變更流程（唯讀、差異、確認、稽核）
 │   │   ├── access.py            # 在閘道節點 worker 上執行並轉換錯誤
@@ -391,7 +416,6 @@ logging:
 |---|---|
 | `meshtastic` SDK 2.7.11 與韌體 2.7.15 以上版本的相容性（以實機驗證） | 依賴版本鎖定 |
 | SDK 同一行程內建立多個 interface 時，除 `publishingThread` 外是否還有其他模組層級共用狀態造成干擾 | 4-3、4-4 |
-| 韌體 TCP API 是否允許多個 client 同時連線（例如手機 App 與本服務並存） | 部署文件 |
 | 容器內無 udev 時，`pyserial` 能否取得 USB VID/PID | DSC-1 |
 | macOS Docker Desktop 容器連線區網節點被拒絕（host 可連線、容器可連路由器），疑似 macOS「區域網路」隱私權限 | 部署文件 |
 | meshtasticd 模擬器映像檔能否用於 CI | 整合測試 |
