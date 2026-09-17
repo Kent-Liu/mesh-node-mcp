@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import time
-from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -26,6 +24,7 @@ from mesh_node_mcp.services.access import (
 )
 from mesh_node_mcp.services.audit import AuditLog
 from mesh_node_mcp.services.nodes import resolve_node, snapshot_nodes
+from mesh_node_mcp.services.responses import BROADCAST_NUM, Delivery, ResponseTracker
 from mesh_node_mcp.storage.database import Database
 from mesh_node_mcp.storage.repositories import (
     Direction,
@@ -39,18 +38,12 @@ from mesh_node_mcp.storage.repositories import (
 logger = logging.getLogger(__name__)
 
 TOPIC_TEXT = "meshtastic.receive.text"
-TOPIC_ROUTING = "meshtastic.receive.routing"
-BROADCAST_NUM = 0xFFFFFFFF
 
 # Meshtastic apps cap message text at 200 bytes so it fits a LoRa packet with headers.
 MAX_TEXT_BYTES = 200
 SEND_TIMEOUT_SECONDS = 15.0
 RECORDER_BUFFER = 1000
-# Routing results are kept briefly so an ACK that arrives before the sender starts
-# waiting is not lost.
-ACK_RETENTION_SECONDS = 300.0
 
-type Delivery = Literal["sent", "relayed", "delivered", "failed", "no_ack"]
 
 DELIVERY_DESCRIPTION = (
     "sent: transmitted, not waiting for an acknowledgement; "
@@ -91,79 +84,6 @@ class MessageListResult(BaseModel):
     gateway: str
     returned: int
     messages: list[MessageItem]
-
-
-@dataclass(frozen=True, slots=True)
-class _Ack:
-    from_num: int
-    error_reason: str
-    received: float
-
-
-class AckTracker:
-    def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
-        self._clock = clock
-        self._acks: dict[tuple[str, int], list[_Ack]] = {}
-        self._changed: dict[tuple[str, int], asyncio.Event] = {}
-
-    def on_event(self, event: MeshEvent) -> None:
-        if event.topic != TOPIC_ROUTING:
-            return
-        packet = event.data.get("packet") or {}
-        decoded = packet.get("decoded") or {}
-        request_id = decoded.get("requestId")
-        if request_id is None or "from" not in packet:
-            return
-        routing = decoded.get("routing") or {}
-        key = (event.gateway_id, int(request_id))
-        now = self._clock()
-        self._prune(now)
-        self._acks.setdefault(key, []).append(
-            _Ack(int(packet["from"]), routing.get("errorReason", "NONE"), now)
-        )
-        waiter = self._changed.get(key)
-        if waiter is not None:
-            waiter.set()
-
-    async def wait(
-        self,
-        gateway_id: str,
-        packet_id: int,
-        *,
-        destination_num: int,
-        timeout_seconds: float,
-    ) -> tuple[Delivery, str | None]:
-        key = (gateway_id, packet_id)
-        broadcast = destination_num == BROADCAST_NUM
-        relayed = False
-        try:
-            with anyio.move_on_after(timeout_seconds):
-                while True:
-                    # Create the waiter before inspecting results so an ACK arriving in
-                    # between still wakes this loop.
-                    waiter = self._changed[key] = asyncio.Event()
-                    for ack in self._acks.get(key, []):
-                        if ack.error_reason != "NONE":
-                            return "failed", ack.error_reason
-                        if not broadcast and ack.from_num == destination_num:
-                            return "delivered", None
-                        relayed = True
-                    if broadcast and relayed:
-                        return "relayed", None
-                    await waiter.wait()
-        finally:
-            self._changed.pop(key, None)
-        return ("relayed" if relayed else "no_ack"), None
-
-    def _prune(self, now: float) -> None:
-        expired = [
-            key
-            for key, acks in self._acks.items()
-            if now - acks[-1].received > ACK_RETENTION_SECONDS
-        ]
-        for key in expired:
-            self._acks.pop(key, None)
-            self._changed.pop(key, None)
 
 
 class MessageRecorder:
@@ -238,7 +158,7 @@ class MessageService:
         caller: GatewayCaller,
         statuses: GatewayStatusLookup,
         database: Database,
-        acks: AckTracker,
+        acks: ResponseTracker,
         limiter: MeshRateLimiter,
         audit: AuditLog,
     ) -> None:
@@ -310,7 +230,7 @@ class MessageService:
         delivery: Delivery = "sent"
         error_reason: str | None = None
         if wait_for_ack:
-            delivery, error_reason = await self._acks.wait(
+            delivery, error_reason = await self._acks.wait_for_ack(
                 gateway,
                 packet_id,
                 destination_num=plan.destination_num,

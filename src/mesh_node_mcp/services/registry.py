@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from mesh_node_mcp.services.channels import ChannelService
+from mesh_node_mcp.services.diagnostics import DiagnosticsService
 from mesh_node_mcp.services.gateways import GatewayService
 from mesh_node_mcp.services.messages import MessageService
 from mesh_node_mcp.services.node_config import NodeConfigService
@@ -16,3 +17,4 @@ class Services:
     channels: ChannelService
     node_config: NodeConfigService
     messages: MessageService
+    diagnostics: DiagnosticsService

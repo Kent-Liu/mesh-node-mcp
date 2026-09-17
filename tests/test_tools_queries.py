@@ -28,7 +28,7 @@ def call(tool: str, arguments: dict[str, Any]) -> Any:
     return anyio.run(scenario)
 
 
-def test_tools_are_listed_in_stable_order_and_marked_read_only() -> None:
+def test_tools_are_listed_in_stable_order_with_declared_risk() -> None:
     server = create_mcp_server(make_services())
 
     async def scenario() -> list[Any]:
@@ -36,11 +36,19 @@ def test_tools_are_listed_in_stable_order_and_marked_read_only() -> None:
             return (await client.list_tools()).tools
 
     tools = anyio.run(scenario)
-    assert [t.name for t in tools] == ["gateway_list", *QUERY_TOOLS, "message_send", "message_list"]
+    assert [t.name for t in tools] == [
+        "gateway_list",
+        *QUERY_TOOLS,
+        "message_send",
+        "message_list",
+        "telemetry_request",
+        "traceroute",
+    ]
+    write_tools = {"message_send", "telemetry_request", "traceroute"}
     for tool in tools:
         assert tool.annotations is not None
         assert tool.output_schema is not None
-        read_only = tool.name != "message_send"
+        read_only = tool.name not in write_tools
         assert tool.annotations.read_only_hint is read_only
         expected = "Risk: read-only" if read_only else "Risk: write"
         assert expected in (tool.description or "")

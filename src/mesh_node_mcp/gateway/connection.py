@@ -34,6 +34,17 @@ class MeshInterfaceLike(Protocol):
         self, text: str, *, destinationId: int | str, wantAck: bool, channelIndex: int
     ) -> Any: ...
 
+    def sendData(
+        self,
+        data: Any,
+        *,
+        destinationId: int | str,
+        portNum: Any,
+        wantResponse: bool,
+        channelIndex: int,
+        hopLimit: int | None = None,
+    ) -> Any: ...
+
     def close(self) -> None: ...
 
 

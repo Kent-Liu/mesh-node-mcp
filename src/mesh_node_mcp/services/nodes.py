@@ -158,11 +158,11 @@ class NodeService:
         return TelemetrySnapshot(
             gateway=gateway,
             node=node_summary(raw, own_num),
-            device_metrics=_snake_keys(raw.get("deviceMetrics")),
-            environment_metrics=_snake_keys(raw.get("environmentMetrics")),
-            air_quality_metrics=_snake_keys(raw.get("airQualityMetrics")),
-            power_metrics=_snake_keys(raw.get("powerMetrics")),
-            local_stats=_snake_keys(raw.get("localStats")),
+            device_metrics=snake_keys(raw.get("deviceMetrics")),
+            environment_metrics=snake_keys(raw.get("environmentMetrics")),
+            air_quality_metrics=snake_keys(raw.get("airQualityMetrics")),
+            power_metrics=snake_keys(raw.get("powerMetrics")),
+            local_stats=snake_keys(raw.get("localStats")),
         )
 
 
@@ -299,7 +299,7 @@ def _position(raw: dict[str, Any] | None) -> Position | None:
     )
 
 
-def _snake_keys(raw: dict[str, Any] | None) -> dict[str, Any] | None:
+def snake_keys(raw: dict[str, Any] | None) -> dict[str, Any] | None:
     if not raw:
         return None
     return {re.sub(r"(?<!^)(?=[A-Z])", "_", key).lower(): value for key, value in raw.items()}

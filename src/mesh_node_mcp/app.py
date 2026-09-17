@@ -17,11 +17,13 @@ from mesh_node_mcp.mcp.server import create_mcp_server
 from mesh_node_mcp.safety.rate_limit import MeshRateLimiter
 from mesh_node_mcp.services.audit import AuditLog
 from mesh_node_mcp.services.channels import ChannelService
+from mesh_node_mcp.services.diagnostics import DiagnosticsService
 from mesh_node_mcp.services.gateways import GatewayService
-from mesh_node_mcp.services.messages import AckTracker, MessageRecorder, MessageService
+from mesh_node_mcp.services.messages import MessageRecorder, MessageService
 from mesh_node_mcp.services.node_config import NodeConfigService
 from mesh_node_mcp.services.nodes import NodeService
 from mesh_node_mcp.services.registry import Services
+from mesh_node_mcp.services.responses import ResponseTracker
 from mesh_node_mcp.storage.database import Database
 from mesh_node_mcp.storage.repositories import delete_messages_before
 
@@ -48,22 +50,19 @@ async def serve(config: AppConfig) -> None:
     database.open()
     manager = GatewayManager(config)
     recorder = MessageRecorder(database)
-    acks = AckTracker()
+    responses = ResponseTracker()
     manager.add_listener(recorder.on_event)
-    manager.add_listener(acks.on_event)
+    manager.add_listener(responses.on_event)
+    # One limiter for every transmitting tool, so their airtime shares one budget per gateway.
+    limiter = MeshRateLimiter(config.safety.mesh_rate_limit)
+    audit = AuditLog(database)
     services = Services(
         gateways=GatewayService(manager),
         nodes=NodeService(manager),
         channels=ChannelService(manager),
         node_config=NodeConfigService(manager),
-        messages=MessageService(
-            manager,
-            manager,
-            database,
-            acks,
-            MeshRateLimiter(config.safety.mesh_rate_limit),
-            AuditLog(database),
-        ),
+        messages=MessageService(manager, manager, database, responses, limiter, audit),
+        diagnostics=DiagnosticsService(manager, manager, responses, limiter, audit),
     )
     mcp_server = create_mcp_server(services, config.safety)
     app = build_asgi_app(config, mcp_server)

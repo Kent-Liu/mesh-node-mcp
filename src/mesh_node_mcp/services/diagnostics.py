@@ -1,0 +1,363 @@
+"""Requests that ask a remote node for fresh data: telemetry and traceroute.
+
+Both transmit on the mesh, so they are subject to the same read-only policy,
+rate limit and audit as sending a message.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from meshtastic.protobuf import mesh_pb2, portnums_pb2, telemetry_pb2
+from pydantic import BaseModel, Field
+
+from mesh_node_mcp.errors import ToolFailure
+from mesh_node_mcp.gateway.connection import MeshInterfaceLike
+from mesh_node_mcp.safety.policy import ensure_writable
+from mesh_node_mcp.safety.rate_limit import MeshRateLimiter
+from mesh_node_mcp.services.access import (
+    GatewayCaller,
+    GatewayStatusLookup,
+    call_gateway,
+    lookup_status,
+)
+from mesh_node_mcp.services.audit import AuditLog
+from mesh_node_mcp.services.nodes import resolve_node, snake_keys, snapshot_nodes
+from mesh_node_mcp.services.responses import BROADCAST_NUM, ResponseTracker
+
+TOPIC_TELEMETRY = "meshtastic.receive.telemetry"
+TOPIC_TRACEROUTE = "meshtastic.receive.traceroute"
+SEND_TIMEOUT_SECONDS = 15.0
+# Firmware reports SNR in traceroutes as dB * 4; this value marks an unknown hop.
+UNKNOWN_SNR = -128
+
+type TelemetryType = Literal["device", "environment", "air_quality", "power", "local_stats"]
+type RequestOutcome = Literal["received", "failed", "no_response"]
+
+_TELEMETRY_FIELDS: dict[str, tuple[str, str]] = {
+    # type: (protobuf oneof field, key in the SDK's decoded dict)
+    "device": ("device_metrics", "deviceMetrics"),
+    "environment": ("environment_metrics", "environmentMetrics"),
+    "air_quality": ("air_quality_metrics", "airQualityMetrics"),
+    "power": ("power_metrics", "powerMetrics"),
+    "local_stats": ("local_stats", "localStats"),
+}
+
+OUTCOME_DESCRIPTION = (
+    "received: the node answered; failed: the mesh reported an error (see error_reason, "
+    "e.g. NO_RESPONSE when the node does not provide this data); no_response: nothing "
+    "arrived before the timeout"
+)
+
+
+class TelemetryRequestResult(BaseModel):
+    gateway: str
+    node: str
+    node_name: str | None = None
+    telemetry_type: TelemetryType
+    outcome: RequestOutcome = Field(description=OUTCOME_DESCRIPTION)
+    error_reason: str | None = None
+    metrics: dict[str, Any] | None = None
+    elapsed_seconds: float
+
+
+class RouteHop(BaseModel):
+    node_id: str = Field(
+        description="Node id, or 'unknown' for a relay that could not be identified"
+    )
+    name: str | None = None
+    snr_db: float | None = Field(
+        default=None, description="SNR of the link into this hop; null for the origin or unknown"
+    )
+
+
+class TracerouteResult(BaseModel):
+    gateway: str
+    destination: str
+    destination_name: str | None = None
+    outcome: RequestOutcome = Field(description=OUTCOME_DESCRIPTION)
+    error_reason: str | None = None
+    towards: list[RouteHop] = Field(
+        default_factory=list, description="Path from the gateway to the destination"
+    )
+    back: list[RouteHop] | None = Field(
+        default=None, description="Path from the destination back to the gateway, when reported"
+    )
+    elapsed_seconds: float
+
+
+@dataclass(frozen=True, slots=True)
+class _Target:
+    own_num: int
+    num: int
+    channel_index: int
+    hop_limit: int
+    names: dict[int, str | None]
+
+    @property
+    def id(self) -> str:
+        return node_id(self.num)
+
+
+class DiagnosticsService:
+    def __init__(
+        self,
+        caller: GatewayCaller,
+        statuses: GatewayStatusLookup,
+        responses: ResponseTracker,
+        limiter: MeshRateLimiter,
+        audit: AuditLog,
+    ) -> None:
+        self._caller = caller
+        self._statuses = statuses
+        self._responses = responses
+        self._limiter = limiter
+        self._audit = audit
+
+    async def request_telemetry(
+        self,
+        gateway: str,
+        node: str,
+        *,
+        telemetry_type: TelemetryType = "device",
+        timeout_seconds: float = 60.0,
+        principal: str | None = None,
+    ) -> TelemetryRequestResult:
+        parameters = {"node": node, "telemetry_type": telemetry_type}
+        started = time.monotonic()
+        target, packet_id = await self._transmit(
+            "telemetry_request",
+            gateway,
+            node,
+            parameters,
+            principal,
+            lambda i, t: send_telemetry_request(i, t, telemetry_type),
+        )
+        outcome = await self._responses.wait_for_response(
+            gateway,
+            packet_id,
+            topic=TOPIC_TELEMETRY,
+            source_num=target.num,
+            timeout_seconds=timeout_seconds,
+        )
+        metrics = None
+        if outcome.reply is not None:
+            _, key = _TELEMETRY_FIELDS[telemetry_type]
+            metrics = snake_keys((outcome.reply.decoded.get("telemetry") or {}).get(key))
+        result = TelemetryRequestResult(
+            gateway=gateway,
+            node=target.id,
+            node_name=target.names.get(target.num),
+            telemetry_type=telemetry_type,
+            outcome=_outcome(outcome.received, outcome.error_reason),
+            error_reason=outcome.error_reason,
+            metrics=metrics,
+            elapsed_seconds=round(time.monotonic() - started, 1),
+        )
+        await self._record(
+            "telemetry_request",
+            gateway,
+            target.id,
+            parameters,
+            principal,
+            result.outcome,
+            result.error_reason,
+        )
+        return result
+
+    async def traceroute(
+        self,
+        gateway: str,
+        node: str,
+        *,
+        timeout_seconds: float = 120.0,
+        principal: str | None = None,
+    ) -> TracerouteResult:
+        parameters = {"node": node}
+        started = time.monotonic()
+        target, packet_id = await self._transmit(
+            "traceroute", gateway, node, parameters, principal, send_traceroute
+        )
+        outcome = await self._responses.wait_for_response(
+            gateway,
+            packet_id,
+            topic=TOPIC_TRACEROUTE,
+            source_num=target.num,
+            timeout_seconds=timeout_seconds,
+        )
+        towards: list[RouteHop] = []
+        back: list[RouteHop] | None = None
+        if outcome.reply is not None:
+            route = outcome.reply.decoded.get("traceroute") or {}
+            towards = build_path(
+                target.own_num,
+                route.get("route"),
+                target.num,
+                route.get("snrTowards"),
+                target.names,
+            )
+            if "snrBack" in route or "routeBack" in route:
+                back = build_path(
+                    target.num,
+                    route.get("routeBack"),
+                    target.own_num,
+                    route.get("snrBack"),
+                    target.names,
+                )
+        result = TracerouteResult(
+            gateway=gateway,
+            destination=target.id,
+            destination_name=target.names.get(target.num),
+            outcome=_outcome(outcome.received, outcome.error_reason),
+            error_reason=outcome.error_reason,
+            towards=towards,
+            back=back,
+            elapsed_seconds=round(time.monotonic() - started, 1),
+        )
+        await self._record(
+            "traceroute",
+            gateway,
+            target.id,
+            parameters,
+            principal,
+            result.outcome,
+            result.error_reason,
+        )
+        return result
+
+    async def _transmit(
+        self,
+        action: str,
+        gateway: str,
+        node: str,
+        parameters: dict[str, Any],
+        principal: str | None,
+        send: Callable[[MeshInterfaceLike, _Target], int],
+    ) -> tuple[_Target, int]:
+        try:
+            ensure_writable(lookup_status(self._statuses, gateway))
+            target = await call_gateway(self._caller, gateway, lambda i: plan_target(i, node))
+            retry_after = self._limiter.try_acquire(gateway)
+            if retry_after is not None:
+                raise ToolFailure(
+                    "rate_limited",
+                    f"too many transmissions on gateway '{gateway}'",
+                    hint=f"Retry in {retry_after:.0f} seconds.",
+                )
+            packet_id = await call_gateway(
+                self._caller,
+                gateway,
+                lambda i: send(i, target),
+                timeout_seconds=SEND_TIMEOUT_SECONDS,
+            )
+        except ToolFailure as failure:
+            await self._audit.record(
+                action=action,
+                principal=principal,
+                gateway_id=gateway,
+                target=node,
+                parameters=parameters,
+                outcome="failure" if failure.code == "gateway_timeout" else "rejected",
+                detail=str(failure),
+            )
+            raise
+        return target, packet_id
+
+    async def _record(
+        self,
+        action: str,
+        gateway: str,
+        target: str,
+        parameters: dict[str, Any],
+        principal: str | None,
+        outcome: RequestOutcome,
+        error_reason: str | None,
+    ) -> None:
+        await self._audit.record(
+            action=action,
+            principal=principal,
+            gateway_id=gateway,
+            target=target,
+            parameters=parameters,
+            outcome="failure" if outcome == "failed" else "success",
+            detail=outcome + (f" ({error_reason})" if error_reason else ""),
+        )
+
+
+def plan_target(interface: MeshInterfaceLike, ref: str) -> _Target:
+    nodes, own_num = snapshot_nodes(interface)
+    raw = resolve_node(nodes, ref)
+    num = int(raw["num"])
+    if num == own_num:
+        raise ToolFailure(
+            "invalid_argument",
+            "the target is the gateway itself",
+            hint="Use node_get_info or telemetry_get for the gateway's own data.",
+        )
+    names = {int(n["num"]): (n.get("user") or {}).get("longName") for n in nodes.values()}
+    return _Target(
+        own_num=own_num,
+        num=num,
+        # Direct requests must use the channel the node was heard on.
+        channel_index=int(raw.get("channel", 0)),
+        hop_limit=int(interface.localNode.localConfig.lora.hop_limit) or 3,
+        names=names,
+    )
+
+
+def send_telemetry_request(
+    interface: MeshInterfaceLike, target: _Target, telemetry_type: TelemetryType
+) -> int:
+    field, _ = _TELEMETRY_FIELDS[telemetry_type]
+    request = telemetry_pb2.Telemetry()
+    getattr(request, field).SetInParent()
+    packet = interface.sendData(
+        request,
+        destinationId=target.num,
+        portNum=portnums_pb2.PortNum.TELEMETRY_APP,
+        wantResponse=True,
+        channelIndex=target.channel_index,
+    )
+    return int(packet.id)
+
+
+def send_traceroute(interface: MeshInterfaceLike, target: _Target) -> int:
+    packet = interface.sendData(
+        mesh_pb2.RouteDiscovery(),
+        destinationId=target.num,
+        portNum=portnums_pb2.PortNum.TRACEROUTE_APP,
+        wantResponse=True,
+        channelIndex=target.channel_index,
+        hopLimit=target.hop_limit,
+    )
+    return int(packet.id)
+
+
+def build_path(
+    origin: int,
+    relays: list[int] | None,
+    destination: int,
+    snrs: list[int] | None,
+    names: dict[int, str | None],
+) -> list[RouteHop]:
+    hops = [RouteHop(node_id=node_id(origin), name=names.get(origin))]
+    path: list[int] = [int(num) for num in relays or []] + [destination]
+    snr_values: list[int] = [int(value) for value in snrs or []]
+    for index, num in enumerate(path):
+        raw_snr = snr_values[index] if index < len(snr_values) else None
+        snr = None if raw_snr is None or raw_snr == UNKNOWN_SNR else raw_snr / 4
+        hops.append(RouteHop(node_id=node_id(num), name=names.get(num), snr_db=snr))
+    return hops
+
+
+def node_id(num: int) -> str:
+    return "unknown" if int(num) == BROADCAST_NUM else f"!{int(num):08x}"
+
+
+def _outcome(received: bool, error_reason: str | None) -> RequestOutcome:
+    if received:
+        return "received"
+    return "failed" if error_reason else "no_response"

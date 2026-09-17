@@ -21,11 +21,13 @@ from mesh_node_mcp.gateway.models import ConnectionState, GatewayStatus
 from mesh_node_mcp.safety.rate_limit import MeshRateLimiter
 from mesh_node_mcp.services.audit import AuditLog
 from mesh_node_mcp.services.channels import ChannelService
+from mesh_node_mcp.services.diagnostics import DiagnosticsService
 from mesh_node_mcp.services.gateways import GatewayService
-from mesh_node_mcp.services.messages import AckTracker, MessageService
+from mesh_node_mcp.services.messages import MessageService
 from mesh_node_mcp.services.node_config import NodeConfigService
 from mesh_node_mcp.services.nodes import NodeService
 from mesh_node_mcp.services.registry import Services
+from mesh_node_mcp.services.responses import ResponseTracker
 from mesh_node_mcp.storage.database import IN_MEMORY, Database
 
 GATEWAY_NUM = 0xA1B2C3D4
@@ -177,6 +179,31 @@ class FakeInterface:
             self.on_send(packet_id, call)
         return mesh_pb2.MeshPacket(id=packet_id)
 
+    def sendData(
+        self,
+        data: Any,
+        *,
+        destinationId: int | str,
+        portNum: Any,
+        wantResponse: bool,
+        channelIndex: int,
+        hopLimit: int | None = None,
+    ) -> mesh_pb2.MeshPacket:
+        packet_id = self.next_packet_id
+        self.next_packet_id += 1
+        call = {
+            "data": data,
+            "destinationId": destinationId,
+            "portNum": portNum,
+            "wantResponse": wantResponse,
+            "channelIndex": channelIndex,
+            "hopLimit": hopLimit,
+        }
+        self.sent.append(call)
+        if self.on_send is not None:
+            self.on_send(packet_id, call)
+        return mesh_pb2.MeshPacket(id=packet_id)
+
     def getMyNodeInfo(self) -> dict[str, Any] | None:
         return self.nodes.get(f"!{self.myInfo.my_node_num:08x}")
 
@@ -267,8 +294,9 @@ def connected_status(
 class MessageFixture:
     service: MessageService
     database: Database
-    acks: AckTracker
+    acks: ResponseTracker
     limiter: MeshRateLimiter
+    diagnostics: DiagnosticsService
 
 
 def make_message_service(
@@ -281,12 +309,13 @@ def make_message_service(
     if database is None:
         database = Database(IN_MEMORY)
         database.open()
-    acks = AckTracker()
+    acks = ResponseTracker()
     limiter = MeshRateLimiter(rate_limit or RateLimitConfig(burst=100, per_minute=100))
-    service = MessageService(
-        caller, StaticStatusSource(statuses), database, acks, limiter, AuditLog(database)
-    )
-    return MessageFixture(service, database, acks, limiter)
+    audit = AuditLog(database)
+    source = StaticStatusSource(statuses)
+    service = MessageService(caller, source, database, acks, limiter, audit)
+    diagnostics = DiagnosticsService(caller, source, acks, limiter, audit)
+    return MessageFixture(service, database, acks, limiter, diagnostics)
 
 
 def make_services(
@@ -295,10 +324,12 @@ def make_services(
     caller = caller or DirectCaller({})
     if statuses is None:
         statuses = [connected_status(gateway_id) for gateway_id in caller.interfaces]
+    fixture = make_message_service(caller, statuses)
     return Services(
         gateways=GatewayService(StaticStatusSource(statuses)),
         nodes=NodeService(caller),
         channels=ChannelService(caller),
         node_config=NodeConfigService(caller),
-        messages=make_message_service(caller, statuses).service,
+        messages=fixture.service,
+        diagnostics=fixture.diagnostics,
     )
