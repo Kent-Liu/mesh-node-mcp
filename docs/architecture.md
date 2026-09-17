@@ -95,7 +95,10 @@ MCP 2026-07-28 協定版本改為無狀態設計，對本專案有以下影響�
 
 ### 4-5 GatewayManager
 
-- 啟動時載入設定檔中的固定節點與資料庫中的動態節點，分別建立 worker。
+- 啟動時載入設定檔中的固定節點與資料庫中的動態節點，分別建立 worker。資料庫中的動態節點若與設定檔的 id 或位址衝突（例如設定檔之後才加入同一個節點），略過並記錄警告。
+- 執行期間可新增、移除動態節點（C-3）：新增時立即啟動 supervisor；移除時先取消 supervisor，等它結束後才關閉 interface 並停止 worker。設定檔中沒有任何閘道節點時，GatewayManager 仍持續執行，以接手之後新增的節點。
+- 移除時若 worker 正在建立 interface，無法中斷該阻塞呼叫；interface 建立完成後會檢查節點是否已被移除，已移除則立即關閉，避免殘留連線。
+- 同一 TCP 位址（主機名稱不分大小寫加 port）或同一序列埠不可被兩個閘道節點使用；設定檔驗證與動態新增皆檢查。
 - 斷線時以指數退避重連（2、4、8 秒，上限 60 秒，加入隨機抖動），並記錄連線狀態：`connecting`、`connected`、`disconnected`、`stopped`。
 - 收到 `connection.lost` 時捨棄舊 interface 並建立新的 interface。關閉 interface 前先自 EventBridge 取消註冊，使 `close()` 發出的事件被忽略。
 - interface 建立後立即註冊至 EventBridge 並確認仍為連線狀態，避免遺漏設定期間發生的斷線。
@@ -122,6 +125,8 @@ MCP 2026-07-28 協定版本改為無狀態設計，對本專案有以下影響�
 | `write` | 變更節點狀態或在 mesh 上發送 | `destructiveHint: false` | 唯讀閘道節點拒絕 |
 | `dangerous` | 可能使節點脫離 mesh 或遺失資料（重新開機、恢復原廠設定、radio 或金鑰變更） | `destructiveHint: true` | 另需兩段式確認 |
 
+工具宣告的是它可能達到的最高風險。部分工具只有特定欄位屬於高風險（例如 `config_set` 改 hop limit 與改 region），由服務在規劃變更時依實際會變動的欄位決定這次呼叫的風險，只有實際風險為 `dangerous` 時才要求確認碼；實際風險不可高於宣告風險。回傳結果的 `risk` 欄位標示這次呼叫的實際風險。
+
 ### 5-2 營運者政策
 
 - `safety.disabled_tools` 列出的工具不註冊，Agent 看不到；名稱不存在時，啟動與 `check-config` 皆回報設定錯誤。
@@ -140,18 +145,43 @@ MCP 2026-07-28 協定版本改為無狀態設計，對本專案有以下影響�
 
 確認碼（`safety/confirmation.py`）：
 
-- 綁定 token 名稱、操作名稱、閘道節點與參數雜湊（參數順序不影響雜湊）。
+- 綁定 token 名稱、操作名稱、閘道節點、參數與預覽的變更內容的雜湊（參數順序不影響雜湊）。節點目前值若在預覽與確認之間被改變，變更內容不同，確認碼即不符，需重新預覽。
 - 時效預設 120 秒（`safety.confirmation_ttl_seconds`），只能使用一次；驗證不符時該確認碼同時作廢。
 - 存於記憶體，服務重新啟動後失效。
 - 依 MCP 無狀態設計，確認碼以一般工具參數傳遞；預覽以正常結果回傳（非錯誤），`next_step` 指示 Agent 先向使用者展示並取得同意。
 
-### 5-4 其他元件
+稽核紀錄的參數含有秘密時（Wi-Fi 密碼、channel 金鑰、channel URL），服務另外提供遮蔽後的稽核參數；確認碼仍綁定原始參數。管理服務本身而非節點的操作（新增、移除閘道節點）不檢查閘道節點唯讀。
+
+### 5-4 高風險欄位與動作
+
+| 範圍 | 需確認的變更 |
+|---|---|
+| LoRa | `region`、`use_preset`、`modem_preset`、`bandwidth`、`spread_factor`、`coding_rate`、`frequency_offset`、`channel_num`、`override_frequency`、`tx_enabled` |
+| 管理權限 | `security.admin_key`、`security.admin_channel_enabled`、`security.is_managed` |
+| TCP 閘道節點的連線 | `network.wifi_enabled`、`wifi_ssid`、`wifi_psk`、`eth_enabled`、`address_mode`、`ipv4_config`、`power.is_power_saving` |
+| Serial 閘道節點的連線 | `security.serial_enabled` |
+| Channel | 既有 channel 的名稱或金鑰變更（節點以名稱與金鑰的雜湊辨識 channel）、刪除 channel、以 replace 模式匯入 channel URL 或匯入時變更 radio 設定 |
+| 裝置動作 | reboot、shutdown、factory reset、NodeDB reset，一律需確認 |
+
+`security.private_key`、`security.public_key` 由節點自行產生，不開放修改。連線類欄位設錯時節點會脫離本服務，通常需要現場處理，因此依閘道節點的連線方式列為高風險。
+
+### 5-5 其他元件
 
 | 元件 | 職責 |
 |---|---|
 | `safety/policy.py` | 唯讀檢查與原因說明 |
 | `safety/rate_limit.py` | 以閘道節點為單位的 token bucket，限制會送上 mesh 的操作；參數格式錯誤等在發送前即被拒絕的請求不消耗額度 |
 | `safety/redaction.py` | 回傳前遮蔽私鑰、Wi-Fi 密碼、MQTT 密碼 |
+
+### 5-6 寫入閘道節點
+
+- 寫入以 AdminMessage 透過 USB/TCP 連線送往閘道節點自身，不經 LoRa 發送，因此不受 mesh 速率限制。不使用 SDK `Node` 的寫入方法，因為它們會印到標準輸出、參數錯誤時結束行程，且不回傳比對回覆所需的封包 id。
+- 送出時要求回應，韌體以 routing 封包回覆：`NONE` 表示已接受，其他原因（例如 `NOT_AUTHORIZED`、`BAD_REQUEST`）轉為 `node_rejected` 錯誤。
+- 實測閘道節點處於 Wi-Fi 省電時，剛喚醒後送出的第一個 admin 請求可能遺失，因此逾時未收到回覆時重送一次；使用的指令皆為設定狀態，重送無副作用。仍未收到回覆時結果標示未確認（`admin_messages_acknowledged`），不視為失敗，因為套用變更而重新開機的節點可能來不及回覆。
+- 一次需要多個指令時（例如刪除 channel 後重寫後續 channel、以 replace 模式匯入 URL），以 `begin_edit_settings`／`commit_edit_settings` 包成交易，節點只儲存與重新開機一次。
+- 節點接受後，同步更新 SDK 保存在記憶體中的設定、channel 與 NodeDB，使查詢工具立即反映變更；節點若已重新開機斷線則略過，重新連線時會重新讀取。
+- config 區段寫入時送出整個區段：以目前值為底合併指定欄位，未指定的欄位維持原值。
+- 設定 owner 時一併送出目前的 `is_licensed`，因為韌體每次都會以訊息中的值覆寫。
 
 ## 6. 資料儲存
 
@@ -162,7 +192,7 @@ SQLite 資料庫位於 `/data/mesh-node-mcp.db`（WAL 模式）。服務共用�
 | `schema_version` | 遷移版本 |
 | `messages` | 收到與送出的文字訊息，依保留天數定期清除（每 6 小時） |
 | `audit_log` | 稽核紀錄 |
-| `gateways` | 透過 MCP 動態新增的閘道節點（C-3） |
+| `gateways` | 透過 MCP 動態新增的閘道節點（C-3），欄位與設定檔的閘道節點項目相同 |
 | `favorite_snapshots` | 遠端節點最愛清單影子資料（F-35） |
 
 ### 6-1 訊息
@@ -184,7 +214,7 @@ SQLite 資料庫位於 `/data/mesh-node-mcp.db`（WAL 模式）。服務共用�
 
 ### 6-3 稽核紀錄
 
-- 會變更節點狀態或在 mesh 上發送的操作，無論成功、失敗或被拒絕，都寫入 `audit_log`。
+- 會變更節點狀態、在 mesh 上發送或變更閘道節點清單的操作，無論成功、失敗或被拒絕，都寫入 `audit_log`。匯出 channel URL 雖不變更節點，但會取出金鑰，同樣記錄。
 - 操作者為通過驗證的 token 名稱，由認證 middleware 寫入 ASGI scope，工具透過 request context 取得。
 - 稽核紀錄的參數不包含訊息內容，只記錄長度。
 
@@ -219,6 +249,7 @@ safety:
   mesh_rate_limit:
     burst: 3
     per_minute: 6
+  expose_channel_keys: false
 
 discovery:
   max_scan_prefix: 22
@@ -242,7 +273,9 @@ logging:
 - 回傳採用 `structuredContent`，同時提供簡短文字摘要，供不支援結構化結果的 client 使用。
 - 錯誤以明確的錯誤類型回傳，例如 `gateway_not_connected`、`read_only`、`rate_limited`、`confirmation_invalid`、`confirmation_expired`、`confirmation_mismatch`，並附帶建議的下一步。預期錯誤在 services 層以 `ToolFailure` 表示，工具層轉為 MCP 工具錯誤（`isError: true`），文字格式為 `代碼: 訊息 Hint: 建議`。
 - 查詢類工具只讀取 SDK 已保存在記憶體中的狀態（NodeDB、連線時取得的設定），不在 mesh 上發送封包。NodeDB 由 SDK 讀取執行緒持續更新，讀取時在 worker 執行緒上複製一份快照。
-- channel 資訊只回傳金鑰類型（`none`、`default_key`、`default_key_variant`、`aes128`、`aes256`），不回傳金鑰與 channel URL。
+- channel 資訊只回傳金鑰類型（`none`、`default_key`、`default_key_variant`、`aes128`、`aes256`），不回傳金鑰與 channel URL；變更預覽中金鑰不同但類型相同時標示為「different key」。
+- `channel_url_export` 回傳的 URL 含有金鑰（S-8 預設不回傳），只有設定 `safety.expose_channel_keys: true` 時才註冊。
+- 變更類工具回傳相同格式：`status`（`applied`、`no_change`、`confirmation_required`）、`risk`、`summary`、`changes`（目前值與新值）、`warnings`（例如節點可能重新開機）與 `detail`。
 
 ## 9. 容器與部署
 
@@ -287,12 +320,16 @@ logging:
 │   │   ├── access.py            # 在閘道節點 worker 上執行並轉換錯誤
 │   │   ├── registry.py          # 服務集合，供 MCP 工具註冊使用
 │   │   ├── protobuf.py          # protobuf 轉換輔助
+│   │   ├── admin.py             # 送 AdminMessage 給閘道節點並確認回覆
 │   │   ├── gateways.py
+│   │   ├── gateway_admin.py     # 新增、移除並保存動態閘道節點
 │   │   ├── nodes.py
 │   │   ├── messages.py
-│   │   ├── node_config.py
-│   │   ├── channels.py
-│   │   └── device_actions.py
+│   │   ├── node_config.py       # 讀取與匯出設定
+│   │   ├── node_settings.py     # owner、config 區段、固定座標、最愛與忽略
+│   │   ├── channels.py          # 讀取 channel
+│   │   ├── channel_admin.py     # 新增、修改、刪除 channel 與 channel URL
+│   │   └── device_actions.py    # reboot、shutdown、factory reset、NodeDB reset
 │   ├── safety/
 │   │   ├── risk.py              # 風險等級與 tool annotations
 │   │   ├── confirmation.py      # 兩段式確認碼
@@ -314,6 +351,7 @@ logging:
 │           ├── nodes.py
 │           ├── messages.py
 │           ├── config.py
+│           ├── settings.py
 │           ├── channels.py
 │           └── device.py
 ├── tests/

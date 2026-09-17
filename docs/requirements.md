@@ -103,7 +103,7 @@
 |---|---|---|
 | F-20 | 設定 owner（長名、短名）。 | v1 |
 | F-21 | 設定 role、LoRa（region、preset、hop limit 等）、position／GPS（含固定座標）、power、device、network。 | v1 |
-| F-22 | 新增、修改、刪除 channel；匯入與匯出 channel URL。 | v1 |
+| F-22 | 新增、修改、刪除 channel；匯入與匯出 channel URL。channel URL 含有金鑰，匯出功能預設關閉，由營運者於設定檔開啟（見 S-8）。 | v1 |
 | F-23 | 管理閘道節點的最愛與忽略清單。 | v1 |
 | F-24 | 設定常用 module config（telemetry、store & forward 等）。 | 後續 |
 | F-25 | reboot、shutdown、factory reset、NodeDB reset（高風險操作，見第 6 節）。 | v1 |
