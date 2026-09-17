@@ -77,6 +77,7 @@ class NodeSummary(BaseModel):
     role: str | None = None
     is_gateway: bool = Field(description="True for the gateway node itself")
     is_favorite: bool
+    is_ignored: bool = Field(description="The gateway drops packets from this node")
     last_heard: datetime | None = None
     snr: float | None = Field(default=None, description="dB of the last packet heard directly")
     hops_away: int | None = Field(default=None, description="0 means heard directly")
@@ -266,6 +267,7 @@ def node_summary(raw: dict[str, Any], own_num: int) -> NodeSummary:
         role=user.get("role", "CLIENT") if user else None,
         is_gateway=num == own_num,
         is_favorite=bool(raw.get("isFavorite", False)),
+        is_ignored=bool(raw.get("isIgnored", False)),
         last_heard=datetime.fromtimestamp(last_heard, UTC) if last_heard else None,
         snr=raw.get("snr"),
         hops_away=raw.get("hopsAway"),

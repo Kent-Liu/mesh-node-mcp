@@ -11,23 +11,35 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from meshtastic.protobuf import channel_pb2, config_pb2, localonly_pb2, mesh_pb2
+from meshtastic.protobuf import (
+    admin_pb2,
+    channel_pb2,
+    config_pb2,
+    localonly_pb2,
+    mesh_pb2,
+    portnums_pb2,
+)
 from pubsub import pub
 
 from mesh_node_mcp.config import RateLimitConfig
 from mesh_node_mcp.gateway.connection import GatewayEndpoint
+from mesh_node_mcp.gateway.events import MeshEvent
 from mesh_node_mcp.gateway.manager import GatewayNotFoundError
 from mesh_node_mcp.gateway.models import ConnectionState, GatewayStatus
+from mesh_node_mcp.safety.confirmation import ConfirmationStore
 from mesh_node_mcp.safety.rate_limit import MeshRateLimiter
+from mesh_node_mcp.services.admin import AdminSender
 from mesh_node_mcp.services.audit import AuditLog
 from mesh_node_mcp.services.channels import ChannelService
 from mesh_node_mcp.services.diagnostics import DiagnosticsService
 from mesh_node_mcp.services.gateways import GatewayService
 from mesh_node_mcp.services.messages import MessageService
 from mesh_node_mcp.services.node_config import NodeConfigService
+from mesh_node_mcp.services.node_settings import NodeSettingsService
 from mesh_node_mcp.services.nodes import NodeService
+from mesh_node_mcp.services.operations import OperationRunner
 from mesh_node_mcp.services.registry import Services
-from mesh_node_mcp.services.responses import ResponseTracker
+from mesh_node_mcp.services.responses import TOPIC_ROUTING, ResponseTracker
 from mesh_node_mcp.storage.database import IN_MEMORY, Database
 
 GATEWAY_NUM = 0xA1B2C3D4
@@ -187,6 +199,7 @@ class FakeInterface:
         portNum: Any,
         wantResponse: bool,
         channelIndex: int,
+        wantAck: bool = False,
         hopLimit: int | None = None,
     ) -> mesh_pb2.MeshPacket:
         packet_id = self.next_packet_id
@@ -196,6 +209,7 @@ class FakeInterface:
             "destinationId": destinationId,
             "portNum": portNum,
             "wantResponse": wantResponse,
+            "wantAck": wantAck,
             "channelIndex": channelIndex,
             "hopLimit": hopLimit,
         }
@@ -203,6 +217,14 @@ class FakeInterface:
         if self.on_send is not None:
             self.on_send(packet_id, call)
         return mesh_pb2.MeshPacket(id=packet_id)
+
+    @property
+    def admin_messages(self) -> list[admin_pb2.AdminMessage]:
+        return [
+            call["data"]
+            for call in self.sent
+            if call.get("portNum") == portnums_pb2.PortNum.ADMIN_APP
+        ]
 
     def getMyNodeInfo(self) -> dict[str, Any] | None:
         return self.nodes.get(f"!{self.myInfo.my_node_num:08x}")
@@ -297,6 +319,8 @@ class MessageFixture:
     acks: ResponseTracker
     limiter: MeshRateLimiter
     diagnostics: DiagnosticsService
+    runner: OperationRunner
+    admin: AdminSender
 
 
 def make_message_service(
@@ -315,21 +339,57 @@ def make_message_service(
     source = StaticStatusSource(statuses)
     service = MessageService(caller, source, database, acks, limiter, audit)
     diagnostics = DiagnosticsService(caller, source, acks, limiter, audit)
-    return MessageFixture(service, database, acks, limiter, diagnostics)
+    runner = OperationRunner(source, ConfirmationStore(120), audit)
+    admin = AdminSender(caller, acks)
+    return MessageFixture(service, database, acks, limiter, diagnostics, runner, admin)
+
+
+def answer_admin(
+    iface: FakeInterface,
+    tracker: ResponseTracker,
+    *,
+    gateway_id: str = "gw",
+    error: str | None = None,
+    silent: bool = False,
+) -> None:
+    """Make the fake node answer admin messages the way the firmware does."""
+
+    def on_send(packet_id: int, call: dict[str, Any]) -> None:
+        if call.get("portNum") != portnums_pb2.PortNum.ADMIN_APP or silent:
+            return
+        packet = {
+            "from": iface.myInfo.my_node_num,
+            "decoded": {"requestId": packet_id, "routing": {"errorReason": error or "NONE"}},
+        }
+        tracker.on_event(MeshEvent(gateway_id, TOPIC_ROUTING, {"packet": packet}))
+
+    iface.on_send = on_send
 
 
 def make_services(
     caller: DirectCaller | None = None, statuses: list[GatewayStatus] | None = None
 ) -> Services:
+    return make_fixture(caller, statuses)[0]
+
+
+def make_fixture(
+    caller: DirectCaller | None = None, statuses: list[GatewayStatus] | None = None
+) -> tuple[Services, MessageFixture]:
     caller = caller or DirectCaller({})
     if statuses is None:
         statuses = [connected_status(gateway_id) for gateway_id in caller.interfaces]
     fixture = make_message_service(caller, statuses)
-    return Services(
-        gateways=GatewayService(StaticStatusSource(statuses)),
+    for gateway_id, iface in caller.interfaces.items():
+        if isinstance(iface, FakeInterface):
+            answer_admin(iface, fixture.acks, gateway_id=gateway_id)
+    source = StaticStatusSource(statuses)
+    services = Services(
+        gateways=GatewayService(source),
         nodes=NodeService(caller),
         channels=ChannelService(caller),
         node_config=NodeConfigService(caller),
+        settings=NodeSettingsService(caller, source, fixture.runner, fixture.admin),
         messages=fixture.service,
         diagnostics=fixture.diagnostics,
     )
+    return services, fixture

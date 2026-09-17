@@ -14,14 +14,18 @@ from mesh_node_mcp.config import AppConfig, resolve_tokens
 from mesh_node_mcp.gateway.manager import GatewayManager
 from mesh_node_mcp.health import health_file_path, heartbeat_loop
 from mesh_node_mcp.mcp.server import create_mcp_server
+from mesh_node_mcp.safety.confirmation import ConfirmationStore
 from mesh_node_mcp.safety.rate_limit import MeshRateLimiter
+from mesh_node_mcp.services.admin import AdminSender
 from mesh_node_mcp.services.audit import AuditLog
 from mesh_node_mcp.services.channels import ChannelService
 from mesh_node_mcp.services.diagnostics import DiagnosticsService
 from mesh_node_mcp.services.gateways import GatewayService
 from mesh_node_mcp.services.messages import MessageRecorder, MessageService
 from mesh_node_mcp.services.node_config import NodeConfigService
+from mesh_node_mcp.services.node_settings import NodeSettingsService
 from mesh_node_mcp.services.nodes import NodeService
+from mesh_node_mcp.services.operations import OperationRunner
 from mesh_node_mcp.services.registry import Services
 from mesh_node_mcp.services.responses import ResponseTracker
 from mesh_node_mcp.storage.database import Database
@@ -56,11 +60,16 @@ async def serve(config: AppConfig) -> None:
     # One limiter for every transmitting tool, so their airtime shares one budget per gateway.
     limiter = MeshRateLimiter(config.safety.mesh_rate_limit)
     audit = AuditLog(database)
+    runner = OperationRunner(
+        manager, ConfirmationStore(config.safety.confirmation_ttl_seconds), audit
+    )
+    admin = AdminSender(manager, responses)
     services = Services(
         gateways=GatewayService(manager),
         nodes=NodeService(manager),
         channels=ChannelService(manager),
         node_config=NodeConfigService(manager),
+        settings=NodeSettingsService(manager, manager, runner, admin),
         messages=MessageService(manager, manager, database, responses, limiter, audit),
         diagnostics=DiagnosticsService(manager, manager, responses, limiter, audit),
     )

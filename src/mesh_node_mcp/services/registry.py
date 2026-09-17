@@ -7,6 +7,7 @@ from mesh_node_mcp.services.diagnostics import DiagnosticsService
 from mesh_node_mcp.services.gateways import GatewayService
 from mesh_node_mcp.services.messages import MessageService
 from mesh_node_mcp.services.node_config import NodeConfigService
+from mesh_node_mcp.services.node_settings import NodeSettingsService
 from mesh_node_mcp.services.nodes import NodeService
 
 
@@ -16,5 +17,6 @@ class Services:
     nodes: NodeService
     channels: ChannelService
     node_config: NodeConfigService
+    settings: NodeSettingsService
     messages: MessageService
     diagnostics: DiagnosticsService

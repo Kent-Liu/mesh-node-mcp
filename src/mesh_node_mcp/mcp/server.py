@@ -11,6 +11,7 @@ from mesh_node_mcp.mcp.tools import (
     gateways,
     messages,
     nodes,
+    settings,
     validate_disabled_tools,
 )
 from mesh_node_mcp.mcp.tools.common import ToolRegistrar
@@ -45,4 +46,5 @@ def create_mcp_server(services: Services, safety: SafetyConfig | None = None) ->
     config.register(tools, services.node_config)
     messages.register(tools, services.messages)
     diagnostics.register(tools, services.diagnostics)
+    settings.register(tools, services.settings)
     return server

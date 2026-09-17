@@ -1,7 +1,15 @@
 from __future__ import annotations
 
 from mesh_node_mcp.config import ConfigError, SafetyConfig
-from mesh_node_mcp.mcp.tools import channels, config, diagnostics, gateways, messages, nodes
+from mesh_node_mcp.mcp.tools import (
+    channels,
+    config,
+    diagnostics,
+    gateways,
+    messages,
+    nodes,
+    settings,
+)
 from mesh_node_mcp.mcp.tools.common import ToolSpec
 
 # Order of tools/list; the protocol asks for a stable order.
@@ -12,6 +20,7 @@ ALL_SPECS: tuple[ToolSpec, ...] = (
     *config.SPECS,
     *messages.SPECS,
     *diagnostics.SPECS,
+    *settings.SPECS,
 )
 
 

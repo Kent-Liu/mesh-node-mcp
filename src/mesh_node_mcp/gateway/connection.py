@@ -42,6 +42,7 @@ class MeshInterfaceLike(Protocol):
         portNum: Any,
         wantResponse: bool,
         channelIndex: int,
+        wantAck: bool = False,
         hopLimit: int | None = None,
     ) -> Any: ...
 

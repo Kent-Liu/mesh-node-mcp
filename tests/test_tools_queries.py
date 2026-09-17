@@ -43,14 +43,34 @@ def test_tools_are_listed_in_stable_order_with_declared_risk() -> None:
         "message_list",
         "telemetry_request",
         "traceroute",
+        "node_set_owner",
+        "config_set",
+        "position_set_fixed",
+        "position_clear_fixed",
+        "node_set_favorite",
+        "node_set_ignored",
     ]
-    write_tools = {"message_send", "telemetry_request", "traceroute"}
+    dangerous_tools = {"config_set"}
+    write_tools = {
+        "message_send",
+        "telemetry_request",
+        "traceroute",
+        "node_set_owner",
+        "position_set_fixed",
+        "position_clear_fixed",
+        "node_set_favorite",
+        "node_set_ignored",
+    }
     for tool in tools:
         assert tool.annotations is not None
         assert tool.output_schema is not None
-        read_only = tool.name not in write_tools
-        assert tool.annotations.read_only_hint is read_only
-        expected = "Risk: read-only" if read_only else "Risk: write"
+        if tool.name in dangerous_tools:
+            expected = "Risk: dangerous"
+        elif tool.name in write_tools:
+            expected = "Risk: write"
+        else:
+            expected = "Risk: read-only"
+        assert tool.annotations.read_only_hint is (expected == "Risk: read-only")
         assert expected in (tool.description or "")
 
 

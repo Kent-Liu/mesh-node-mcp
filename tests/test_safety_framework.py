@@ -276,3 +276,30 @@ def test_check_config_reports_unknown_disabled_tool(
     )
     assert main(["check-config", "--config", str(path)]) == 2
     assert "reboot_all" in capsys.readouterr().err
+
+
+def test_planned_risk_lowers_declared_risk() -> None:
+    r = Runner()
+    plan = OperationPlan(summary="hop limit", changes=CHANGE.changes, risk=Risk.WRITE)
+    result = r.run(Risk.DANGEROUS, plan)
+    assert result.status is OperationStatus.APPLIED and result.risk is Risk.WRITE
+
+
+def test_planned_risk_cannot_exceed_declared_risk() -> None:
+    r = Runner()
+    plan = OperationPlan(summary="region", changes=CHANGE.changes, risk=Risk.DANGEROUS)
+    with pytest.raises(ValueError):
+        r.run(Risk.WRITE, plan)
+    assert r.applied == []
+
+
+def test_audit_parameters_replace_bound_parameters() -> None:
+    r = Runner()
+    r.run(Risk.WRITE, CHANGE, parameters={"psk": "secret"}, audit_parameters={"psk": "<redacted>"})
+    assert "secret" not in str(r.audit()[0])
+
+
+def test_service_operations_can_skip_the_gateway_check() -> None:
+    r = Runner(read_only=True)
+    result = r.run(Risk.WRITE, CHANGE, gateway="not-yet-added", check_writable=False)
+    assert result.status is OperationStatus.APPLIED
