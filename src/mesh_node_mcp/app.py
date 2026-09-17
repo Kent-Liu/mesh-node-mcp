@@ -22,6 +22,7 @@ from mesh_node_mcp.services.channel_admin import ChannelAdminService
 from mesh_node_mcp.services.channels import ChannelService
 from mesh_node_mcp.services.device_actions import DeviceActionService
 from mesh_node_mcp.services.diagnostics import DiagnosticsService
+from mesh_node_mcp.services.gateway_admin import GatewayAdminService
 from mesh_node_mcp.services.gateways import GatewayService
 from mesh_node_mcp.services.messages import MessageRecorder, MessageService
 from mesh_node_mcp.services.node_config import NodeConfigService
@@ -68,6 +69,7 @@ async def serve(config: AppConfig) -> None:
     admin = AdminSender(manager, responses)
     services = Services(
         gateways=GatewayService(manager),
+        gateway_admin=GatewayAdminService(manager, database, runner),
         nodes=NodeService(manager),
         channels=ChannelService(manager),
         channel_admin=ChannelAdminService(manager, runner, admin, audit),
@@ -77,6 +79,7 @@ async def serve(config: AppConfig) -> None:
         messages=MessageService(manager, manager, database, responses, limiter, audit),
         diagnostics=DiagnosticsService(manager, manager, responses, limiter, audit),
     )
+    await services.gateway_admin.restore()
     mcp_server = create_mcp_server(services, config.safety)
     app = build_asgi_app(config, mcp_server)
     uvicorn_config = uvicorn.Config(

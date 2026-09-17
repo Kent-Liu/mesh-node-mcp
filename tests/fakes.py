@@ -21,10 +21,10 @@ from meshtastic.protobuf import (
 )
 from pubsub import pub
 
-from mesh_node_mcp.config import RateLimitConfig
+from mesh_node_mcp.config import AppConfig, RateLimitConfig
 from mesh_node_mcp.gateway.connection import GatewayEndpoint
 from mesh_node_mcp.gateway.events import MeshEvent
-from mesh_node_mcp.gateway.manager import GatewayNotFoundError
+from mesh_node_mcp.gateway.manager import GatewayManager, GatewayNotFoundError
 from mesh_node_mcp.gateway.models import ConnectionState, GatewayStatus
 from mesh_node_mcp.safety.confirmation import ConfirmationStore
 from mesh_node_mcp.safety.rate_limit import MeshRateLimiter
@@ -34,6 +34,7 @@ from mesh_node_mcp.services.channel_admin import ChannelAdminService
 from mesh_node_mcp.services.channels import ChannelService
 from mesh_node_mcp.services.device_actions import DeviceActionService
 from mesh_node_mcp.services.diagnostics import DiagnosticsService
+from mesh_node_mcp.services.gateway_admin import GatewayAdminService
 from mesh_node_mcp.services.gateways import GatewayService
 from mesh_node_mcp.services.messages import MessageService
 from mesh_node_mcp.services.node_config import NodeConfigService
@@ -390,6 +391,11 @@ def make_fixture(
     source = StaticStatusSource(statuses)
     services = Services(
         gateways=GatewayService(source),
+        gateway_admin=GatewayAdminService(
+            GatewayManager(minimal_config(), interface_factory=FakeFactory()),
+            fixture.database,
+            fixture.runner,
+        ),
         nodes=NodeService(caller),
         channels=ChannelService(caller),
         channel_admin=ChannelAdminService(
@@ -402,3 +408,9 @@ def make_fixture(
         diagnostics=fixture.diagnostics,
     )
     return services, fixture
+
+
+def minimal_config(**overrides: Any) -> AppConfig:
+    data: dict[str, Any] = {"auth": {"tokens": [{"name": "t", "value_env": "T"}]}}
+    data.update(overrides)
+    return AppConfig.model_validate(data)

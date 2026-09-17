@@ -45,4 +45,18 @@ CREATE TABLE audit_log (
 CREATE INDEX audit_log_by_time ON audit_log (time);
 """
 
-MIGRATIONS: tuple[str, ...] = (_V1,)
+_V2 = """
+-- Gateways added through MCP; gateways from the configuration file are not stored.
+CREATE TABLE gateways (
+    id          TEXT    PRIMARY KEY,
+    transport   TEXT    NOT NULL CHECK (transport IN ('tcp', 'serial')),
+    host        TEXT,
+    port        INTEGER,
+    device      TEXT,
+    read_only   INTEGER NOT NULL DEFAULT 0,
+    created_at  INTEGER NOT NULL,
+    principal   TEXT
+);
+"""
+
+MIGRATIONS: tuple[str, ...] = (_V1, _V2)

@@ -4,6 +4,10 @@ Each gateway gets a supervisor task that owns its worker thread and
 interface. When the SDK reports a lost connection the interface is discarded
 and a new one is created; the SDK's own in-place reconnect is not relied on
 because it gives up after a single attempt.
+
+Gateways from the configuration file exist for the life of the process.
+Dynamic gateways can be added and removed while the manager runs; removing one
+stops its supervisor before its interface and worker are closed.
 """
 
 from __future__ import annotations
@@ -17,7 +21,7 @@ from datetime import UTC, datetime, timedelta
 
 import anyio
 
-from mesh_node_mcp.config import AppConfig, TcpGatewayConfig
+from mesh_node_mcp.config import AppConfig, SerialGatewayConfig, TcpGatewayConfig
 from mesh_node_mcp.gateway.connection import (
     GatewayEndpoint,
     InterfaceFactory,
@@ -64,6 +68,14 @@ class GatewayNotFoundError(KeyError):
     pass
 
 
+class GatewayConflictError(ValueError):
+    """A new gateway reuses the id or the address of an existing one."""
+
+
+class GatewayNotRemovableError(ValueError):
+    """Gateways from the configuration file cannot be removed at runtime."""
+
+
 class GatewayNotConnectedError(Exception):
     def __init__(self, gateway_id: str, state: ConnectionState, last_error: str | None) -> None:
         super().__init__(f"gateway '{gateway_id}' is {state}")
@@ -84,6 +96,10 @@ class _Gateway:
     last_error: str | None = None
     next_retry_at: datetime | None = None
     lost: asyncio.Event = field(default_factory=asyncio.Event)
+    # Set from the event loop, read on the worker thread after an open completes.
+    removed: bool = False
+    scope: anyio.CancelScope | None = None
+    finished: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 class GatewayManager:
@@ -99,12 +115,10 @@ class GatewayManager:
         self._backoff = backoff
         self._bridge: EventBridge | None = None
         self._listeners: list[EventListener] = []
-        self._gateways: dict[str, _Gateway] = {
-            endpoint.id: _Gateway(
-                endpoint=endpoint, source="config", worker=GatewayWorker(endpoint.id)
-            )
-            for endpoint in config.gateways
-        }
+        self._task_group: anyio.abc.TaskGroup | None = None
+        self._gateways: dict[str, _Gateway] = {}
+        for endpoint in config.gateways:
+            self.add_gateway(endpoint, source="config")
 
     async def run(self) -> None:
         """Supervise all gateways until cancelled, then close every connection."""
@@ -115,11 +129,15 @@ class GatewayManager:
         self._bridge.start()
         try:
             async with anyio.create_task_group() as tg:
-                for gateway in self._gateways.values():
-                    tg.start_soon(self._supervise, gateway, name=f"supervise-{gateway.endpoint.id}")
+                self._task_group = tg
+                for gateway in list(self._gateways.values()):
+                    self._start(gateway)
+                # Keep running with no gateways, so ones added later are supervised.
+                await anyio.sleep_forever()
         finally:
+            self._task_group = None
             with anyio.CancelScope(shield=True):
-                for gateway in self._gateways.values():
+                for gateway in list(self._gateways.values()):
                     await self._close(gateway)
                     gateway.state = ConnectionState.STOPPED
                     gateway.worker.stop()
@@ -128,6 +146,42 @@ class GatewayManager:
     def add_listener(self, listener: EventListener) -> None:
         """Receive events from all gateways; must be called before run()."""
         self._listeners.append(listener)
+
+    def check_new_gateway(self, endpoint: GatewayEndpoint) -> None:
+        """Raise GatewayConflictError if the id or address is already used."""
+        if endpoint.id in self._gateways:
+            raise GatewayConflictError(f"gateway id '{endpoint.id}' is already in use")
+        for other in self._gateways.values():
+            if _address_key(other.endpoint) == _address_key(endpoint):
+                raise GatewayConflictError(
+                    f"{_address_key(endpoint)[1]} is already used by gateway '{other.endpoint.id}'"
+                )
+
+    def add_gateway(self, endpoint: GatewayEndpoint, *, source: str = "dynamic") -> None:
+        """Register a gateway; once the manager runs, it starts connecting immediately."""
+        self.check_new_gateway(endpoint)
+        gateway = _Gateway(endpoint=endpoint, source=source, worker=GatewayWorker(endpoint.id))
+        self._gateways[endpoint.id] = gateway
+        if self._task_group is not None:
+            self._start(gateway)
+
+    async def remove_gateway(self, gateway_id: str) -> None:
+        gateway = self._gateways.get(gateway_id)
+        if gateway is None:
+            raise GatewayNotFoundError(gateway_id)
+        if gateway.source == "config":
+            raise GatewayNotRemovableError(
+                f"gateway '{gateway_id}' comes from the configuration file"
+            )
+        del self._gateways[gateway_id]
+        gateway.removed = True
+        if gateway.scope is not None:
+            gateway.scope.cancel()
+            await gateway.finished.wait()
+        await self._close(gateway)
+        gateway.state = ConnectionState.STOPPED
+        gateway.worker.stop()
+        logger.info("gateway %s removed", gateway_id)
 
     def list_status(self) -> list[GatewayStatus]:
         return [self._status(gateway) for gateway in self._gateways.values()]
@@ -162,6 +216,21 @@ class GatewayManager:
             raise GatewayNotFoundError(gateway_id)
         return self._status(gateway)
 
+    def _start(self, gateway: _Gateway) -> None:
+        assert self._task_group is not None
+        gateway.scope = anyio.CancelScope()
+        self._task_group.start_soon(
+            self._run_supervisor, gateway, name=f"supervise-{gateway.endpoint.id}"
+        )
+
+    async def _run_supervisor(self, gateway: _Gateway) -> None:
+        assert gateway.scope is not None
+        try:
+            with gateway.scope:
+                await self._supervise(gateway)
+        finally:
+            gateway.finished.set()
+
     async def _supervise(self, gateway: _Gateway) -> None:
         gateway_id = gateway.endpoint.id
         attempt = 0
@@ -195,9 +264,19 @@ class GatewayManager:
     async def _connect(self, gateway: _Gateway) -> str | None:
         """Open the interface; return an error message on failure."""
         endpoint = gateway.endpoint
+
+        def open_unless_removed() -> MeshInterfaceLike:
+            interface = self._factory(endpoint)
+            # Removal cancels the wait for this call but not the call itself; an
+            # interface opened after that point would otherwise stay connected.
+            if gateway.removed:
+                interface.close()
+                raise GatewayNotFoundError(endpoint.id)
+            return interface
+
         try:
             interface = await gateway.worker.run(
-                lambda: self._factory(endpoint), timeout_seconds=OPEN_TIMEOUT_SECONDS
+                open_unless_removed, timeout_seconds=OPEN_TIMEOUT_SECONDS
             )
         except WorkerTimeoutError as exc:
             self._replace_worker(gateway)
@@ -307,6 +386,12 @@ class GatewayManager:
             elif not is_supported(version):
                 reasons.append(ReadOnlyReason.FIRMWARE_UNSUPPORTED)
         return reasons
+
+
+def _address_key(endpoint: GatewayEndpoint) -> tuple[str, str]:
+    if isinstance(endpoint, SerialGatewayConfig):
+        return ("serial", endpoint.device)
+    return ("tcp", f"{endpoint.host.lower()}:{endpoint.port}")
 
 
 def _is_connected(interface: MeshInterfaceLike) -> bool:

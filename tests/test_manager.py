@@ -4,7 +4,7 @@ from typing import Any
 import anyio
 import pytest
 
-from mesh_node_mcp.config import AppConfig
+from mesh_node_mcp.config import AppConfig, TcpGatewayConfig
 from mesh_node_mcp.gateway.connection import GatewayConnectError
 from mesh_node_mcp.gateway.manager import GatewayManager, GatewayNotFoundError
 from mesh_node_mcp.gateway.models import ConnectionState, ReadOnlyReason
@@ -292,3 +292,15 @@ def test_call_timeout_triggers_reconnect() -> None:
         run_manager(manager, body)
     finally:
         release.set()
+
+
+def test_manager_without_configured_gateways_supervises_added_ones() -> None:
+    factory = FakeFactory(outcomes={"late": [FakeInterface(node_num=0x3333)]})
+    manager = GatewayManager(make_config(gateways=[]), interface_factory=factory)
+
+    async def body(m: GatewayManager) -> None:
+        await anyio.sleep(0.05)
+        m.add_gateway(TcpGatewayConfig(id="late", transport="tcp", host="192.0.2.40"))
+        await wait_until(lambda: state_of(m, "late") == ConnectionState.CONNECTED)
+
+    run_manager(manager, body)

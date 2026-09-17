@@ -164,3 +164,48 @@ def _message_from_row(row: sqlite3.Row) -> MessageRecord:
         error_reason=row["error_reason"],
         principal=row["principal"],
     )
+
+
+def insert_gateway(
+    conn: sqlite3.Connection, row: dict[str, Any], *, created_at: int, principal: str | None
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO gateways (id, transport, host, port, device, read_only, created_at, principal)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            row["id"],
+            row["transport"],
+            row.get("host"),
+            row.get("port"),
+            row.get("device"),
+            int(bool(row.get("read_only", False))),
+            created_at,
+            principal,
+        ),
+    )
+
+
+def delete_gateway(conn: sqlite3.Connection, gateway_id: str) -> bool:
+    return conn.execute("DELETE FROM gateways WHERE id = ?", (gateway_id,)).rowcount > 0
+
+
+def list_gateways(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Stored gateways in the shape of the configuration file's gateway entries."""
+    rows = conn.execute(
+        "SELECT id, transport, host, port, device, read_only FROM gateways ORDER BY created_at, id"
+    ).fetchall()
+    result = []
+    for row in rows:
+        entry: dict[str, Any] = {
+            "id": row["id"],
+            "transport": row["transport"],
+            "read_only": bool(row["read_only"]),
+        }
+        if row["transport"] == "tcp":
+            entry.update(host=row["host"], port=row["port"])
+        else:
+            entry["device"] = row["device"]
+        result.append(entry)
+    return result

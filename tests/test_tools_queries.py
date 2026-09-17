@@ -40,6 +40,8 @@ def test_tools_are_listed_in_stable_order_with_declared_risk() -> None:
     tools = anyio.run(scenario)
     assert [t.name for t in tools] == [
         "gateway_list",
+        "gateway_add",
+        "gateway_remove",
         "node_get_info",
         "node_list",
         "telemetry_get",

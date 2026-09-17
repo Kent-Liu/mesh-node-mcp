@@ -121,6 +121,12 @@ class AppConfig(_Model):
         shared = sorted({d for d in devices if devices.count(d) > 1})
         if shared:
             raise ValueError(f"serial device used by more than one gateway: {', '.join(shared)}")
+        addresses = [
+            f"{g.host.lower()}:{g.port}" for g in self.gateways if isinstance(g, TcpGatewayConfig)
+        ]
+        repeated = sorted({a for a in addresses if addresses.count(a) > 1})
+        if repeated:
+            raise ValueError(f"address used by more than one gateway: {', '.join(repeated)}")
         return self
 
 

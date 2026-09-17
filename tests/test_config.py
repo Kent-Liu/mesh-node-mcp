@@ -117,3 +117,13 @@ def test_resolve_config_path_precedence(monkeypatch: pytest.MonkeyPatch) -> None
     assert resolve_config_path(None) == Path("/env/config.yaml")
     monkeypatch.delenv("MESH_NODE_MCP_CONFIG")
     assert resolve_config_path(None) == Path("/config/config.yaml")
+
+
+def test_shared_tcp_address(tmp_path: Path) -> None:
+    content = MINIMAL + (
+        "gateways:\n"
+        "  - {id: a, transport: tcp, host: Node.local}\n"
+        "  - {id: b, transport: tcp, host: node.local, port: 4403}\n"
+    )
+    with pytest.raises(ConfigError, match=r"node\.local:4403"):
+        load_config(write(tmp_path, content))
