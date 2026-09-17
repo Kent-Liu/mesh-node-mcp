@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 from mesh_node_mcp.services.channel_admin import ChannelAdminService
 from mesh_node_mcp.services.channels import ChannelService
+from mesh_node_mcp.services.device_actions import DeviceActionService
 from mesh_node_mcp.services.diagnostics import DiagnosticsService
 from mesh_node_mcp.services.gateways import GatewayService
 from mesh_node_mcp.services.messages import MessageService
@@ -20,5 +21,6 @@ class Services:
     channel_admin: ChannelAdminService
     node_config: NodeConfigService
     settings: NodeSettingsService
+    device: DeviceActionService
     messages: MessageService
     diagnostics: DiagnosticsService

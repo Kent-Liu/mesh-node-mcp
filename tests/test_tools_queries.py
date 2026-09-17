@@ -60,6 +60,10 @@ def test_tools_are_listed_in_stable_order_with_declared_risk() -> None:
         "position_clear_fixed",
         "node_set_favorite",
         "node_set_ignored",
+        "device_reboot",
+        "device_shutdown",
+        "device_factory_reset",
+        "device_nodedb_reset",
     ]
     risks = {spec.name: spec.risk for spec in ALL_SPECS}
     for tool in tools:
