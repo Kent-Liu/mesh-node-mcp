@@ -13,7 +13,11 @@ from mesh_node_mcp.config import AppConfig, resolve_tokens
 from mesh_node_mcp.gateway.manager import GatewayManager
 from mesh_node_mcp.health import health_file_path, heartbeat_loop
 from mesh_node_mcp.mcp.server import create_mcp_server
+from mesh_node_mcp.services.channels import ChannelService
 from mesh_node_mcp.services.gateways import GatewayService
+from mesh_node_mcp.services.node_config import NodeConfigService
+from mesh_node_mcp.services.nodes import NodeService
+from mesh_node_mcp.services.registry import Services
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +36,13 @@ def build_asgi_app(config: AppConfig, mcp_server: MCPServer) -> ASGIApp:
 
 async def serve(config: AppConfig) -> None:
     manager = GatewayManager(config)
-    mcp_server = create_mcp_server(GatewayService(manager))
+    services = Services(
+        gateways=GatewayService(manager),
+        nodes=NodeService(manager),
+        channels=ChannelService(manager),
+        node_config=NodeConfigService(manager),
+    )
+    mcp_server = create_mcp_server(services)
     app = build_asgi_app(config, mcp_server)
     uvicorn_config = uvicorn.Config(
         app,

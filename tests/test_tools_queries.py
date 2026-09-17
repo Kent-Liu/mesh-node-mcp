@@ -1,0 +1,94 @@
+"""Query tools exercised through an in-memory MCP client."""
+
+from typing import Any
+
+import anyio
+from mcp import Client
+
+from mesh_node_mcp.mcp.server import create_mcp_server
+from tests.fakes import MQTT_PASSWORD, DirectCaller, FakeInterface, make_services
+
+QUERY_TOOLS = [
+    "node_get_info",
+    "node_list",
+    "telemetry_get",
+    "channel_list",
+    "config_get",
+    "config_export",
+]
+
+
+def call(tool: str, arguments: dict[str, Any]) -> Any:
+    server = create_mcp_server(make_services(DirectCaller({"gw": FakeInterface()})))
+
+    async def scenario() -> Any:
+        async with Client(server) as client:
+            return await client.call_tool(tool, arguments)
+
+    return anyio.run(scenario)
+
+
+def test_tools_are_listed_in_stable_order_and_marked_read_only() -> None:
+    server = create_mcp_server(make_services())
+
+    async def scenario() -> list[Any]:
+        async with Client(server) as client:
+            return (await client.list_tools()).tools
+
+    tools = anyio.run(scenario)
+    assert [t.name for t in tools] == ["gateway_list", *QUERY_TOOLS]
+    for tool in tools:
+        assert tool.annotations is not None and tool.annotations.read_only_hint is True
+        assert tool.output_schema is not None
+        assert "Risk: read-only" in (tool.description or "")
+
+
+def test_node_get_info_tool() -> None:
+    result = call("node_get_info", {"gateway": "gw"})
+    assert result.is_error is False
+    assert result.structured_content["node"]["id"] == "!a1b2c3d4"
+    assert result.structured_content["lora"]["region"] == "TW"
+
+
+def test_node_list_tool_validates_arguments() -> None:
+    result = call("node_list", {"gateway": "gw", "limit": 1000})
+    assert result.is_error is True
+
+    result = call("node_list", {"gateway": "gw", "favorites_only": True})
+    assert result.is_error is False
+    assert [n["id"] for n in result.structured_content["nodes"]] == ["!0000a001"]
+
+
+def test_telemetry_get_tool() -> None:
+    result = call("telemetry_get", {"gateway": "gw", "node": "!0000a001"})
+    assert result.structured_content["environment_metrics"]["temperature"] == 21.5
+
+
+def test_channel_list_tool() -> None:
+    result = call("channel_list", {"gateway": "gw"})
+    assert [c["display_name"] for c in result.structured_content["channels"]] == [
+        "MediumFast",
+        "Team",
+    ]
+
+
+def test_config_tools_never_leak_secrets() -> None:
+    for tool, args in (("config_get", {"gateway": "gw"}), ("config_export", {"gateway": "gw"})):
+        result = call(tool, args)
+        assert result.is_error is False
+        assert MQTT_PASSWORD not in str(result.model_dump())
+
+
+def test_expected_failures_are_reported_as_tool_errors() -> None:
+    result = call("node_get_info", {"gateway": "nope"})
+    assert result.is_error is True
+    text = result.content[0].text
+    assert "gateway_not_found" in text and "gateway_list" in text
+
+    result = call("telemetry_get", {"gateway": "gw", "node": "Valley Base"})
+    assert result.is_error is True
+    assert "node_ambiguous" in result.content[0].text
+
+    result = call("config_get", {"gateway": "gw", "sections": ["radio"]})
+    assert result.is_error is True
+    assert "invalid_argument" in result.content[0].text

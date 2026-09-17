@@ -82,3 +82,61 @@ def test_unreachable_host_fails_fast() -> None:
 
     anyio.run(scenario)
     assert "cannot reach 192.0.2.1:4403" in (manager.get_status("void").last_error or "")
+
+
+def test_query_services_against_real_node() -> None:
+    from mesh_node_mcp.safety.redaction import REDACTED
+    from mesh_node_mcp.services.channels import ChannelService
+    from mesh_node_mcp.services.node_config import NodeConfigService
+    from mesh_node_mcp.services.nodes import NodeService
+
+    config = config_for({"id": "real", "transport": "tcp", "host": HOST})
+    manager = GatewayManager(config)
+    results: dict[str, Any] = {}
+
+    async def scenario() -> None:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(manager.run)
+            with anyio.fail_after(90):
+                while manager.get_status("real").state != ConnectionState.CONNECTED:
+                    await anyio.sleep(0.2)
+            nodes = NodeService(manager)
+            results["info"] = await nodes.gateway_info("real")
+            results["nodes"] = await nodes.list_nodes("real", limit=5)
+            own_id = results["info"].node.id
+            results["telemetry"] = await nodes.telemetry("real", own_id)
+            results["channels"] = await ChannelService(manager).list_channels(
+                "real", include_disabled=True
+            )
+            node_config = NodeConfigService(manager)
+            results["config"] = await node_config.get_config("real", None)
+            results["export"] = await node_config.export_config("real")
+            tg.cancel_scope.cancel()
+
+    anyio.run(scenario)
+
+    info = results["info"]
+    assert parse_firmware_version(info.node.firmware_version) is not None
+    assert info.lora.region
+    assert info.nodedb_size >= 1
+
+    listed = results["nodes"]
+    assert 1 <= listed.returned <= 5
+    assert listed.total_matching >= listed.returned
+    heard = [n.last_heard for n in listed.nodes if n.last_heard is not None]
+    assert heard == sorted(heard, reverse=True)
+
+    assert results["telemetry"].node.is_gateway
+
+    channels = results["channels"].channels
+    assert len(channels) == 8
+    assert channels[0].role == "PRIMARY"
+
+    cfg = results["config"]
+    assert "lora" in cfg.config and "mqtt" in cfg.module_config
+    private_key = cfg.config["security"].get("private_key")
+    assert private_key in ("", REDACTED)
+
+    export = results["export"]
+    assert export.yaml.startswith("# mesh-node-mcp configuration export")
+    assert export.redacted_fields == cfg.redacted_fields

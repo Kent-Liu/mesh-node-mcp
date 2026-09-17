@@ -1,0 +1,313 @@
+"""Node information from a gateway's in-memory state.
+
+Everything here reads what the SDK already holds (the NodeDB and the local
+node's config received at connect time); nothing is transmitted on the mesh.
+"""
+
+from __future__ import annotations
+
+import re
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from mesh_node_mcp.errors import ToolFailure
+from mesh_node_mcp.gateway.connection import MeshInterfaceLike, read_identity
+from mesh_node_mcp.gateway.models import NodeIdentity
+from mesh_node_mcp.services.access import GatewayCaller, call_gateway
+from mesh_node_mcp.services.protobuf import enum_name
+
+_SNAPSHOT_ATTEMPTS = 3
+_HEX_ID = re.compile(r"^!?([0-9a-fA-F]{8})$")
+
+
+class DeviceMetrics(BaseModel):
+    battery_level: int | None = Field(
+        default=None, description="Battery percent; 101 means running on external power"
+    )
+    voltage: float | None = None
+    channel_utilization: float | None = Field(
+        default=None, description="Percent of airtime in use on the channel, as heard by the node"
+    )
+    air_util_tx: float | None = Field(
+        default=None, description="Percent of airtime used by the node's own transmissions"
+    )
+    uptime_seconds: int | None = None
+
+
+class Position(BaseModel):
+    latitude: float | None = None
+    longitude: float | None = None
+    altitude: int | None = Field(default=None, description="Meters")
+    time: datetime | None = None
+    location_source: str | None = None
+
+
+class LoraSummary(BaseModel):
+    region: str
+    use_preset: bool
+    modem_preset: str | None = Field(default=None, description="Only meaningful when use_preset")
+    hop_limit: int
+    tx_enabled: bool
+    tx_power: int = Field(description="dBm; 0 means the region default")
+    channel_num: int = Field(description="Frequency slot; 0 means derived from the channel name")
+
+
+class GatewayNodeInfo(BaseModel):
+    gateway: str
+    node: NodeIdentity
+    device_metrics: DeviceMetrics | None
+    position: Position | None
+    lora: LoraSummary
+    has_wifi: bool | None = None
+    has_bluetooth: bool | None = None
+    has_pkc: bool | None = Field(default=None, description="Supports public key encryption")
+    can_shutdown: bool | None = None
+    reboot_count: int | None = None
+    nodedb_size: int = Field(description="Number of nodes in the gateway's NodeDB")
+
+
+class NodeSummary(BaseModel):
+    num: int
+    id: str
+    long_name: str | None = None
+    short_name: str | None = None
+    hw_model: str | None = None
+    role: str | None = None
+    is_gateway: bool = Field(description="True for the gateway node itself")
+    is_favorite: bool
+    last_heard: datetime | None = None
+    snr: float | None = Field(default=None, description="dB of the last packet heard directly")
+    hops_away: int | None = Field(default=None, description="0 means heard directly")
+    battery_level: int | None = Field(default=None, description="101 means external power")
+    position: Position | None = None
+
+
+class NodeListResult(BaseModel):
+    gateway: str
+    total_matching: int
+    returned: int
+    nodes: list[NodeSummary]
+
+
+class TelemetrySnapshot(BaseModel):
+    gateway: str
+    node: NodeSummary
+    device_metrics: dict[str, Any] | None = None
+    environment_metrics: dict[str, Any] | None = None
+    air_quality_metrics: dict[str, Any] | None = None
+    power_metrics: dict[str, Any] | None = None
+    local_stats: dict[str, Any] | None = None
+    note: str = Field(
+        default=(
+            "Latest values the gateway has received; each metric group keeps the most "
+            "recent report and no per-metric timestamp is available."
+        )
+    )
+
+
+class NodeService:
+    def __init__(self, caller: GatewayCaller) -> None:
+        self._caller = caller
+
+    async def gateway_info(self, gateway: str) -> GatewayNodeInfo:
+        return await call_gateway(self._caller, gateway, lambda i: read_gateway_info(gateway, i))
+
+    async def list_nodes(
+        self,
+        gateway: str,
+        *,
+        favorites_only: bool = False,
+        heard_within_minutes: int | None = None,
+        name_contains: str | None = None,
+        limit: int = 50,
+        now: datetime | None = None,
+    ) -> NodeListResult:
+        nodes, own_num = await call_gateway(self._caller, gateway, snapshot_nodes)
+        summaries = [node_summary(raw, own_num) for raw in nodes.values()]
+
+        if favorites_only:
+            summaries = [s for s in summaries if s.is_favorite]
+        if heard_within_minutes is not None:
+            cutoff = (now or datetime.now(UTC)) - timedelta(minutes=heard_within_minutes)
+            summaries = [
+                s for s in summaries if s.last_heard is not None and s.last_heard >= cutoff
+            ]
+        if name_contains:
+            needle = name_contains.casefold()
+            summaries = [
+                s
+                for s in summaries
+                if any(needle in (v or "").casefold() for v in (s.long_name, s.short_name, s.id))
+            ]
+
+        epoch = datetime.fromtimestamp(0, UTC)
+        summaries.sort(key=lambda s: s.last_heard or epoch, reverse=True)
+        selected = summaries[:limit]
+        return NodeListResult(
+            gateway=gateway,
+            total_matching=len(summaries),
+            returned=len(selected),
+            nodes=selected,
+        )
+
+    async def telemetry(self, gateway: str, node: str) -> TelemetrySnapshot:
+        nodes, own_num = await call_gateway(self._caller, gateway, snapshot_nodes)
+        raw = resolve_node(nodes, node)
+        return TelemetrySnapshot(
+            gateway=gateway,
+            node=node_summary(raw, own_num),
+            device_metrics=_snake_keys(raw.get("deviceMetrics")),
+            environment_metrics=_snake_keys(raw.get("environmentMetrics")),
+            air_quality_metrics=_snake_keys(raw.get("airQualityMetrics")),
+            power_metrics=_snake_keys(raw.get("powerMetrics")),
+            local_stats=_snake_keys(raw.get("localStats")),
+        )
+
+
+def read_gateway_info(gateway: str, interface: MeshInterfaceLike) -> GatewayNodeInfo:
+    identity = read_identity(interface)
+    own = interface.getMyNodeInfo() or {}
+    metadata = interface.metadata
+    lora = interface.localNode.localConfig.lora
+    nodes = getattr(interface, "nodes", None) or {}
+    return GatewayNodeInfo(
+        gateway=gateway,
+        node=identity,
+        device_metrics=_device_metrics(own.get("deviceMetrics")),
+        position=_position(own.get("position")),
+        lora=LoraSummary(
+            region=enum_name(lora, "region"),
+            use_preset=lora.use_preset,
+            modem_preset=enum_name(lora, "modem_preset") if lora.use_preset else None,
+            hop_limit=lora.hop_limit,
+            tx_enabled=lora.tx_enabled,
+            tx_power=lora.tx_power,
+            channel_num=lora.channel_num,
+        ),
+        has_wifi=metadata.hasWifi if metadata is not None else None,
+        has_bluetooth=metadata.hasBluetooth if metadata is not None else None,
+        has_pkc=metadata.hasPKC if metadata is not None else None,
+        can_shutdown=metadata.canShutdown if metadata is not None else None,
+        reboot_count=interface.myInfo.reboot_count if interface.myInfo is not None else None,
+        nodedb_size=len(nodes),
+    )
+
+
+def snapshot_nodes(interface: MeshInterfaceLike) -> tuple[dict[str, dict[str, Any]], int]:
+    """Copy the NodeDB and return it with the gateway's own node number.
+
+    The SDK reader thread mutates the NodeDB concurrently, so a copy can fail
+    with a size-changed error and is retried.
+    """
+    own_num = int(interface.myInfo.my_node_num)
+    for attempt in range(_SNAPSHOT_ATTEMPTS):
+        try:
+            source = getattr(interface, "nodes", None) or {}
+            return {key: _deep_copy(value) for key, value in dict(source).items()}, own_num
+        except RuntimeError:
+            if attempt == _SNAPSHOT_ATTEMPTS - 1:
+                raise
+    raise AssertionError("unreachable")
+
+
+def resolve_node(nodes: dict[str, dict[str, Any]], ref: str) -> dict[str, Any]:
+    """Find a node by !id, 8-digit hex, decimal node number, or exact long/short name."""
+    text = ref.strip()
+    by_num = {int(n["num"]): n for n in nodes.values() if "num" in n}
+
+    match = _HEX_ID.match(text)
+    if match is not None:
+        found = by_num.get(int(match.group(1), 16))
+        if found is not None:
+            return found
+    if text.isdigit() and int(text) in by_num:
+        return by_num[int(text)]
+
+    folded = text.casefold()
+    named = [
+        n
+        for n in nodes.values()
+        if folded
+        in {
+            (n.get("user", {}).get("longName") or "").casefold(),
+            (n.get("user", {}).get("shortName") or "").casefold(),
+        }
+    ]
+    if len(named) == 1:
+        return named[0]
+    if len(named) > 1:
+        ids = ", ".join(sorted(n.get("user", {}).get("id", "?") for n in named))
+        raise ToolFailure(
+            "node_ambiguous",
+            f"'{ref}' matches several nodes: {ids}",
+            hint="Use the node id (for example !a1b2c3d4) instead of the name.",
+        )
+    raise ToolFailure(
+        "node_not_found",
+        f"no node matching '{ref}' in the gateway's NodeDB",
+        hint="Use node_list to search by name; nodes appear only after they have been heard.",
+    )
+
+
+def node_summary(raw: dict[str, Any], own_num: int) -> NodeSummary:
+    num = int(raw.get("num", 0))
+    user = raw.get("user") or {}
+    metrics = raw.get("deviceMetrics") or {}
+    last_heard = raw.get("lastHeard")
+    return NodeSummary(
+        num=num,
+        id=user.get("id") or f"!{num:08x}",
+        long_name=user.get("longName"),
+        short_name=user.get("shortName"),
+        hw_model=user.get("hwModel"),
+        # Protobuf-to-dict conversion omits the default role.
+        role=user.get("role", "CLIENT") if user else None,
+        is_gateway=num == own_num,
+        is_favorite=bool(raw.get("isFavorite", False)),
+        last_heard=datetime.fromtimestamp(last_heard, UTC) if last_heard else None,
+        snr=raw.get("snr"),
+        hops_away=raw.get("hopsAway"),
+        battery_level=metrics.get("batteryLevel"),
+        position=_position(raw.get("position")),
+    )
+
+
+def _device_metrics(raw: dict[str, Any] | None) -> DeviceMetrics | None:
+    if not raw:
+        return None
+    return DeviceMetrics(
+        battery_level=raw.get("batteryLevel"),
+        voltage=raw.get("voltage"),
+        channel_utilization=raw.get("channelUtilization"),
+        air_util_tx=raw.get("airUtilTx"),
+        uptime_seconds=raw.get("uptimeSeconds"),
+    )
+
+
+def _position(raw: dict[str, Any] | None) -> Position | None:
+    if not raw or ("latitude" not in raw and "longitude" not in raw):
+        return None
+    timestamp = raw.get("time")
+    return Position(
+        latitude=raw.get("latitude"),
+        longitude=raw.get("longitude"),
+        altitude=raw.get("altitude"),
+        time=datetime.fromtimestamp(timestamp, UTC) if timestamp else None,
+        location_source=raw.get("locationSource"),
+    )
+
+
+def _snake_keys(raw: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not raw:
+        return None
+    return {re.sub(r"(?<!^)(?=[A-Z])", "_", key).lower(): value for key, value in raw.items()}
+
+
+def _deep_copy(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _deep_copy(v) for k, v in dict(value).items()}
+    if isinstance(value, list):
+        return [_deep_copy(v) for v in list(value)]
+    return value

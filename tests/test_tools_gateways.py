@@ -10,16 +10,7 @@ from mesh_node_mcp.gateway.models import (
     ReadOnlyReason,
 )
 from mesh_node_mcp.mcp.server import create_mcp_server
-from mesh_node_mcp.services.gateways import GatewayService
-
-
-class StaticSource:
-    def __init__(self, statuses: list[GatewayStatus]) -> None:
-        self.statuses = statuses
-
-    def list_status(self) -> list[GatewayStatus]:
-        return self.statuses
-
+from tests.fakes import make_services
 
 STATUSES = [
     GatewayStatus(
@@ -47,7 +38,7 @@ STATUSES = [
 
 
 def test_gateway_list_tool() -> None:
-    server = create_mcp_server(GatewayService(StaticSource(STATUSES)))
+    server = create_mcp_server(make_services(statuses=STATUSES))
 
     async def scenario() -> None:
         async with Client(server) as client:

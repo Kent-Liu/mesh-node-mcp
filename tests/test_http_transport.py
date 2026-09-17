@@ -14,12 +14,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mesh_node_mcp.app import build_asgi_app
 from mesh_node_mcp.config import load_config
 from mesh_node_mcp.mcp.server import create_mcp_server
-from mesh_node_mcp.services.gateways import GatewayService
-
-
-class EmptySource:
-    def list_status(self) -> list:
-        return []
+from tests.fakes import make_services
 
 
 def free_port() -> int:
@@ -43,7 +38,7 @@ def config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 def test_http_requires_token_and_serves_mcp(config) -> None:
     async def scenario() -> None:
-        app = build_asgi_app(config, create_mcp_server(GatewayService(EmptySource())))
+        app = build_asgi_app(config, create_mcp_server(make_services()))
         server = uvicorn.Server(
             uvicorn.Config(app, host="127.0.0.1", port=config.server.port, log_config=None)
         )

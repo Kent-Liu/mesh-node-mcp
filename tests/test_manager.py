@@ -244,3 +244,51 @@ def test_default_backoff_bounds() -> None:
     for _ in range(50):
         assert 2.0 <= exponential_backoff(0) <= 4.8
         assert 48.0 <= exponential_backoff(10) <= 72.0
+
+
+def test_call_runs_on_worker_and_rejects_unavailable_gateways() -> None:
+    import threading
+
+    from mesh_node_mcp.gateway.manager import GatewayNotConnectedError
+
+    factory = FakeFactory(outcomes={"usb-gw": [GatewayConnectError("cannot open /dev/ttyUSB0")]})
+    manager = GatewayManager(make_config(), interface_factory=factory, backoff=lambda a: 30)
+
+    async def body(m: GatewayManager) -> None:
+        await wait_until(lambda: state_of(m, "tcp-gw") == ConnectionState.CONNECTED)
+        await wait_until(lambda: m.get_status("usb-gw").last_error is not None)
+
+        def read(iface: Any) -> tuple[int, str]:
+            return int(iface.myInfo.my_node_num), threading.current_thread().name
+
+        assert await m.call("tcp-gw", read, timeout_seconds=5) == (0xA1B2C3D4, "gateway-tcp-gw")
+        with pytest.raises(GatewayNotConnectedError) as info:
+            await m.call("usb-gw", read, timeout_seconds=5)
+        assert info.value.last_error == "cannot open /dev/ttyUSB0"
+        with pytest.raises(GatewayNotFoundError):
+            await m.call("missing", read, timeout_seconds=5)
+
+    run_manager(manager, body)
+
+
+def test_call_timeout_triggers_reconnect() -> None:
+    import threading
+
+    from mesh_node_mcp.gateway.worker import WorkerTimeoutError
+
+    release = threading.Event()
+    factory = FakeFactory()
+    config = make_config(gateways=[{"id": "tcp-gw", "transport": "tcp", "host": "192.0.2.10"}])
+    manager = GatewayManager(config, interface_factory=factory, backoff=lambda a: 0.01)
+
+    async def body(m: GatewayManager) -> None:
+        await wait_until(lambda: state_of(m, "tcp-gw") == ConnectionState.CONNECTED)
+        with pytest.raises(WorkerTimeoutError):
+            await m.call("tcp-gw", lambda iface: release.wait(), timeout_seconds=0.1)
+        await wait_until(lambda: factory.calls["tcp-gw"] == 2)
+        await wait_until(lambda: state_of(m, "tcp-gw") == ConnectionState.CONNECTED)
+
+    try:
+        run_manager(manager, body)
+    finally:
+        release.set()

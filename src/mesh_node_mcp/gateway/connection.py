@@ -25,6 +25,8 @@ type GatewayEndpoint = TcpGatewayConfig | SerialGatewayConfig
 class MeshInterfaceLike(Protocol):
     metadata: Any
     myInfo: Any
+    localNode: Any
+    nodes: Any
 
     def getMyNodeInfo(self) -> dict[str, Any] | None: ...
 

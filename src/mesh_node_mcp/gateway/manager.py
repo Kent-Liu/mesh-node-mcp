@@ -59,6 +59,14 @@ class GatewayNotFoundError(KeyError):
     pass
 
 
+class GatewayNotConnectedError(Exception):
+    def __init__(self, gateway_id: str, state: ConnectionState, last_error: str | None) -> None:
+        super().__init__(f"gateway '{gateway_id}' is {state}")
+        self.gateway_id = gateway_id
+        self.state = state
+        self.last_error = last_error
+
+
 @dataclass
 class _Gateway:
     endpoint: GatewayEndpoint
@@ -111,6 +119,30 @@ class GatewayManager:
 
     def list_status(self) -> list[GatewayStatus]:
         return [self._status(gateway) for gateway in self._gateways.values()]
+
+    async def call[T](
+        self,
+        gateway_id: str,
+        fn: Callable[[MeshInterfaceLike], T],
+        *,
+        timeout_seconds: float,
+    ) -> T:
+        """Run fn with the gateway's interface on its worker thread."""
+        gateway = self._gateways.get(gateway_id)
+        if gateway is None:
+            raise GatewayNotFoundError(gateway_id)
+        interface = gateway.interface
+        if gateway.state is not ConnectionState.CONNECTED or interface is None:
+            raise GatewayNotConnectedError(gateway_id, gateway.state, gateway.last_error)
+        try:
+            return await gateway.worker.run(lambda: fn(interface), timeout_seconds=timeout_seconds)
+        except WorkerTimeoutError:
+            # The worker is stuck inside the SDK; treat the link as lost so the
+            # supervisor rebuilds both the interface and the worker.
+            if gateway.interface is interface:
+                self._replace_worker(gateway)
+                gateway.lost.set()
+            raise
 
     def get_status(self, gateway_id: str) -> GatewayStatus:
         gateway = self._gateways.get(gateway_id)

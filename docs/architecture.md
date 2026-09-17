@@ -186,7 +186,9 @@ logging:
 - 工具名稱、描述與參數說明使用英文，描述中註明風險等級與副作用。
 - 所有需要指定節點的工具都帶 `gateway` 參數，並保留選填的 `target_node`。
 - 回傳採用 `structuredContent`，同時提供簡短文字摘要，供不支援結構化結果的 client 使用。
-- 錯誤以明確的錯誤類型回傳，例如 `gateway_not_connected`、`read_only`、`confirmation_required`、`firmware_unsupported`、`rate_limited`，並附帶建議的下一步。
+- 錯誤以明確的錯誤類型回傳，例如 `gateway_not_connected`、`read_only`、`confirmation_required`、`firmware_unsupported`、`rate_limited`，並附帶建議的下一步。預期錯誤在 services 層以 `ToolFailure` 表示，工具層轉為 MCP 工具錯誤（`isError: true`），文字格式為 `代碼: 訊息 Hint: 建議`。
+- 查詢類工具只讀取 SDK 已保存在記憶體中的狀態（NodeDB、連線時取得的設定），不在 mesh 上發送封包。NodeDB 由 SDK 讀取執行緒持續更新，讀取時在 worker 執行緒上複製一份快照。
+- channel 資訊只回傳金鑰類型（`none`、`default_key`、`default_key_variant`、`aes128`、`aes256`），不回傳金鑰與 channel URL。
 
 ## 9. 容器與部署
 
@@ -208,6 +210,7 @@ logging:
 │   ├── __main__.py              # 進入點：serve、check-config、healthcheck
 │   ├── app.py                   # 組裝設定、儲存、閘道管理與 MCP server
 │   ├── config.py                # 設定檔模型
+│   ├── errors.py                # 回報給 Agent 的預期錯誤（錯誤代碼與建議）
 │   ├── auth.py                  # Bearer token middleware
 │   ├── health.py                # 心跳檔寫入與健康檢查
 │   ├── logging_setup.py         # 日誌格式設定
@@ -223,6 +226,10 @@ logging:
 │   │   ├── network_scan.py
 │   │   └── usb_ids.py
 │   ├── services/
+│   │   ├── access.py            # 在閘道節點 worker 上執行並轉換錯誤
+│   │   ├── registry.py          # 服務集合，供 MCP 工具註冊使用
+│   │   ├── protobuf.py          # protobuf 轉換輔助
+│   │   ├── gateways.py
 │   │   ├── nodes.py
 │   │   ├── messages.py
 │   │   ├── node_config.py
@@ -241,6 +248,7 @@ logging:
 │   └── mcp/
 │       ├── server.py
 │       └── tools/
+│           ├── common.py
 │           ├── gateways.py
 │           ├── discovery.py
 │           ├── nodes.py

@@ -1,0 +1,16 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from mesh_node_mcp.services.channels import ChannelService
+from mesh_node_mcp.services.gateways import GatewayService
+from mesh_node_mcp.services.node_config import NodeConfigService
+from mesh_node_mcp.services.nodes import NodeService
+
+
+@dataclass(frozen=True)
+class Services:
+    gateways: GatewayService
+    nodes: NodeService
+    channels: ChannelService
+    node_config: NodeConfigService

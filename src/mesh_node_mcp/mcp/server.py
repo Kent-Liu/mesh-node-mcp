@@ -3,8 +3,8 @@ from __future__ import annotations
 from mcp.server import MCPServer
 
 from mesh_node_mcp import SERVER_NAME, __version__
-from mesh_node_mcp.mcp.tools import gateways
-from mesh_node_mcp.services.gateways import GatewayService
+from mesh_node_mcp.mcp.tools import channels, config, gateways, nodes
+from mesh_node_mcp.services.registry import Services
 
 INSTRUCTIONS = """\
 Manages Meshtastic nodes connected to this service over TCP or USB/Serial.
@@ -14,7 +14,7 @@ confirmation for dangerous operations and may be disabled by the operator.
 """
 
 
-def create_mcp_server(gateway_service: GatewayService) -> MCPServer:
+def create_mcp_server(services: Services) -> MCPServer:
     server = MCPServer(
         name=SERVER_NAME,
         title="Meshtastic node manager",
@@ -22,5 +22,8 @@ def create_mcp_server(gateway_service: GatewayService) -> MCPServer:
         instructions=INSTRUCTIONS,
     )
     # Registration order is the order of tools/list, which the protocol asks to be stable.
-    gateways.register(server, gateway_service)
+    gateways.register(server, services.gateways)
+    nodes.register(server, services.nodes)
+    channels.register(server, services.channels)
+    config.register(server, services.node_config)
     return server
