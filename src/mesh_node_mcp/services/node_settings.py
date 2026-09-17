@@ -119,7 +119,10 @@ class NodeSettingsService:
             )
             dangerous = DANGEROUS_CONFIG_FIELDS | LINK_CONFIG_FIELDS[transport]
             risky = [c.path for c in changes if _matches(c.path, dangerous)]
-            summary = f"set {len(changes)} {section} setting(s) on gateway '{gateway}'"
+            if changes:
+                summary = f"set {len(changes)} {section} setting(s) on gateway '{gateway}'"
+            else:
+                summary = f"the {section} settings of gateway '{gateway}' already have these values"
             if risky:
                 summary += (
                     f"; {', '.join(risky)} can disconnect the node from the mesh or from "

@@ -227,6 +227,13 @@ def test_radio_change_requires_confirmation_bound_to_the_preview() -> None:
     assert s.iface.localNode.localConfig.lora.modem_preset == config_pb2.Config.LoRaConfig.LONG_FAST
 
 
+def test_config_already_matching_is_no_change() -> None:
+    s = Setup()
+    result = s.run("set_config", "gw", "lora", {"hop_limit": 5, "region": "TW"})
+    assert result.status is OperationStatus.NO_CHANGE and "already" in result.summary
+    assert s.iface.sent == []
+
+
 def test_setting_a_dangerous_field_to_its_current_value_is_not_dangerous() -> None:
     s = Setup()
     result = s.run("set_config", "gw", "lora", {"region": "TW", "hop_limit": 2})
