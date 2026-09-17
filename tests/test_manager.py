@@ -1,0 +1,246 @@
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+import anyio
+import pytest
+
+from mesh_node_mcp.config import AppConfig
+from mesh_node_mcp.gateway.connection import GatewayConnectError
+from mesh_node_mcp.gateway.manager import GatewayManager, GatewayNotFoundError
+from mesh_node_mcp.gateway.models import ConnectionState, ReadOnlyReason
+from tests.fakes import FakeFactory, FakeInterface
+
+
+def make_config(**overrides: Any) -> AppConfig:
+    data: dict[str, Any] = {
+        "auth": {"tokens": [{"name": "t", "value_env": "T"}]},
+        "gateways": [
+            {"id": "tcp-gw", "transport": "tcp", "host": "192.0.2.10"},
+            {"id": "usb-gw", "transport": "serial", "device": "/dev/ttyUSB0"},
+        ],
+    }
+    data.update(overrides)
+    return AppConfig.model_validate(data)
+
+
+async def wait_until(predicate: Callable[[], bool], timeout: float = 3.0) -> None:
+    with anyio.fail_after(timeout):
+        while not predicate():
+            await anyio.sleep(0.01)
+
+
+def run_manager(manager: GatewayManager, body: Callable[[GatewayManager], Awaitable[None]]) -> None:
+    async def scenario() -> None:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(manager.run)
+            await body(manager)
+            tg.cancel_scope.cancel()
+
+    anyio.run(scenario)
+
+
+def state_of(manager: GatewayManager, gateway_id: str) -> ConnectionState:
+    return manager.get_status(gateway_id).state
+
+
+def test_status_is_available_before_run() -> None:
+    manager = GatewayManager(make_config(), interface_factory=FakeFactory())
+    assert [s.state for s in manager.list_status()] == [
+        ConnectionState.DISCONNECTED,
+        ConnectionState.DISCONNECTED,
+    ]
+    with pytest.raises(GatewayNotFoundError):
+        manager.get_status("missing")
+
+
+def test_connects_and_reports_identity() -> None:
+    factory = FakeFactory(
+        outcomes={
+            "tcp-gw": [FakeInterface(node_num=0x1111)],
+            "usb-gw": [FakeInterface(node_num=0x2222)],
+        }
+    )
+    manager = GatewayManager(make_config(), interface_factory=factory, backoff=lambda a: 0.01)
+
+    async def body(m: GatewayManager) -> None:
+        await wait_until(lambda: all(s.state == "connected" for s in m.list_status()))
+        tcp = m.get_status("tcp-gw")
+        assert tcp.address == "192.0.2.10:4403"
+        assert tcp.source == "config"
+        assert tcp.node is not None
+        assert tcp.node.id == "!00001111"
+        assert tcp.node.firmware_version == "2.7.15.567b8ea"
+        assert tcp.read_only is False
+        assert tcp.connected_since is not None
+        assert m.get_status("usb-gw").address == "/dev/ttyUSB0"
+
+    run_manager(manager, body)
+    # Shutdown closes every interface on its gateway's worker thread.
+    assert all(iface.closed for _, iface in factory.opened)
+    assert {iface.close_thread for _, iface in factory.opened} == {
+        "gateway-tcp-gw",
+        "gateway-usb-gw",
+    }
+    assert {s.state for s in manager.list_status()} == {ConnectionState.STOPPED}
+
+
+def test_old_or_unknown_firmware_is_read_only() -> None:
+    factory = FakeFactory(
+        outcomes={
+            "tcp-gw": [FakeInterface(node_num=1, firmware="2.6.11.60ec05e")],
+            "usb-gw": [FakeInterface(node_num=2, firmware="")],
+        }
+    )
+    manager = GatewayManager(make_config(), interface_factory=factory, backoff=lambda a: 0.01)
+
+    async def body(m: GatewayManager) -> None:
+        await wait_until(lambda: all(s.state == "connected" for s in m.list_status()))
+        assert m.get_status("tcp-gw").read_only_reasons == [ReadOnlyReason.FIRMWARE_UNSUPPORTED]
+        assert m.get_status("usb-gw").read_only_reasons == [ReadOnlyReason.FIRMWARE_UNKNOWN]
+
+    run_manager(manager, body)
+
+
+def test_configured_read_only_reasons() -> None:
+    config = make_config(
+        safety={"read_only": True},
+        gateways=[{"id": "gw", "transport": "tcp", "host": "192.0.2.1", "read_only": True}],
+    )
+    manager = GatewayManager(config, interface_factory=FakeFactory())
+    status = manager.get_status("gw")
+    assert status.read_only is True
+    assert status.read_only_reasons == [ReadOnlyReason.GLOBAL, ReadOnlyReason.GATEWAY_CONFIG]
+
+
+def test_retries_after_connect_failure() -> None:
+    factory = FakeFactory(
+        outcomes={
+            "tcp-gw": [
+                GatewayConnectError("cannot reach 192.0.2.10:4403: TimeoutError"),
+                GatewayConnectError("cannot reach 192.0.2.10:4403: TimeoutError"),
+                FakeInterface(node_num=0x1111),
+            ],
+        }
+    )
+    config = make_config(gateways=[{"id": "tcp-gw", "transport": "tcp", "host": "192.0.2.10"}])
+    delays: list[int] = []
+
+    def backoff(attempt: int) -> float:
+        delays.append(attempt)
+        return 0.01
+
+    manager = GatewayManager(config, interface_factory=factory, backoff=backoff)
+
+    async def body(m: GatewayManager) -> None:
+        await wait_until(lambda: state_of(m, "tcp-gw") == ConnectionState.CONNECTED)
+        assert m.get_status("tcp-gw").last_error is None
+
+    run_manager(manager, body)
+    assert factory.calls["tcp-gw"] == 3
+    assert delays == [0, 1]
+
+
+def test_failure_is_visible_while_waiting_to_retry() -> None:
+    factory = FakeFactory(outcomes={"tcp-gw": [GatewayConnectError("cannot reach host")]})
+    config = make_config(gateways=[{"id": "tcp-gw", "transport": "tcp", "host": "192.0.2.10"}])
+    manager = GatewayManager(config, interface_factory=factory, backoff=lambda a: 30)
+
+    async def body(m: GatewayManager) -> None:
+        await wait_until(lambda: m.get_status("tcp-gw").next_retry_at is not None)
+        status = m.get_status("tcp-gw")
+        assert status.state == ConnectionState.DISCONNECTED
+        assert status.last_error == "cannot reach host"
+
+    run_manager(manager, body)
+
+
+def test_reconnects_with_new_interface_after_loss() -> None:
+    first, second = FakeInterface(node_num=0x1111), FakeInterface(node_num=0x1111)
+    factory = FakeFactory(outcomes={"tcp-gw": [first, second]})
+    config = make_config(gateways=[{"id": "tcp-gw", "transport": "tcp", "host": "192.0.2.10"}])
+    manager = GatewayManager(config, interface_factory=factory, backoff=lambda a: 0.01)
+
+    async def body(m: GatewayManager) -> None:
+        await wait_until(lambda: state_of(m, "tcp-gw") == ConnectionState.CONNECTED)
+        first.drop()
+        await wait_until(lambda: factory.calls["tcp-gw"] == 2)
+        await wait_until(lambda: state_of(m, "tcp-gw") == ConnectionState.CONNECTED)
+        assert first.closed
+
+    run_manager(manager, body)
+
+
+def test_close_event_does_not_trigger_reconnect() -> None:
+    factory = FakeFactory()
+    config = make_config(gateways=[{"id": "tcp-gw", "transport": "tcp", "host": "192.0.2.10"}])
+    manager = GatewayManager(config, interface_factory=factory, backoff=lambda a: 0.01)
+
+    async def body(m: GatewayManager) -> None:
+        await wait_until(lambda: state_of(m, "tcp-gw") == ConnectionState.CONNECTED)
+        await anyio.sleep(0.1)
+
+    run_manager(manager, body)
+    assert factory.calls["tcp-gw"] == 1
+
+
+def test_same_node_on_two_gateways_is_rejected() -> None:
+    factory = FakeFactory(
+        outcomes={
+            "tcp-gw": [FakeInterface(node_num=0xABCD)],
+            "usb-gw": [FakeInterface(node_num=0xABCD)],
+        }
+    )
+    manager = GatewayManager(make_config(), interface_factory=factory, backoff=lambda a: 30)
+
+    async def body(m: GatewayManager) -> None:
+        await wait_until(
+            lambda: (
+                any(s.state == "connected" for s in m.list_status())
+                and any(s.last_error for s in m.list_status())
+            )
+        )
+        connected = [s for s in m.list_status() if s.state == ConnectionState.CONNECTED]
+        rejected = [s for s in m.list_status() if s.last_error]
+        assert len(connected) == 1
+        assert rejected[0].last_error == (
+            f"node !0000abcd is already connected as gateway '{connected[0].id}'"
+        )
+
+    run_manager(manager, body)
+    assert all(iface.closed for _, iface in factory.opened)
+
+
+def test_stuck_open_replaces_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    import mesh_node_mcp.gateway.manager as manager_module
+
+    monkeypatch.setattr(manager_module, "OPEN_TIMEOUT_SECONDS", 0.1)
+    release = threading.Event()
+    attempts: list[str] = []
+
+    def factory(endpoint: Any) -> FakeInterface:
+        attempts.append(threading.current_thread().name)
+        if len(attempts) == 1:
+            release.wait()
+        return FakeInterface()
+
+    config = make_config(gateways=[{"id": "tcp-gw", "transport": "tcp", "host": "192.0.2.10"}])
+    manager = GatewayManager(config, interface_factory=factory, backoff=lambda a: 0.01)
+
+    async def body(m: GatewayManager) -> None:
+        await wait_until(lambda: state_of(m, "tcp-gw") == ConnectionState.CONNECTED)
+
+    try:
+        run_manager(manager, body)
+    finally:
+        release.set()
+    assert len(attempts) == 2
+
+
+def test_default_backoff_bounds() -> None:
+    from mesh_node_mcp.gateway.manager import exponential_backoff
+
+    for _ in range(50):
+        assert 2.0 <= exponential_backoff(0) <= 4.8
+        assert 48.0 <= exponential_backoff(10) <= 72.0

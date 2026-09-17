@@ -1,0 +1,60 @@
+[project]
+name = "mesh-node-mcp"
+version = "0.1.0"
+description = "MCP server for managing Meshtastic nodes over TCP and USB/Serial"
+license = "MIT"
+requires-python = ">=3.13,<3.15"
+keywords = ["meshtastic", "mcp", "lora", "mesh"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.13",
+    "Operating System :: POSIX :: Linux",
+]
+dependencies = [
+    "mcp>=2.2,<3",
+    "meshtastic>=2.7.11,<2.8",
+    "pydantic>=2.12,<3",
+    "pyyaml>=6.0.1,<7",
+    "starlette>=0.48",
+    "uvicorn>=0.31.1",
+]
+
+[project.scripts]
+mesh-node-mcp = "mesh_node_mcp.__main__:main"
+
+[dependency-groups]
+dev = [
+    "anyio>=4.9",
+    "httpx2>=2.5",
+    "pyright>=1.1.400",
+    "pytest>=8.4",
+    "ruff>=0.12",
+]
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mesh_node_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = ["integration: requires a real Meshtastic node"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "ASYNC", "RUF"]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests poll observable state with explicit deadlines instead of wiring events into production code.
+"tests/**" = ["ASYNC109", "ASYNC110"]
+
+[tool.pyright]
+include = ["src", "tests"]
+pythonVersion = "3.13"
+typeCheckingMode = "standard"

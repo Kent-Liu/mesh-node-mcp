@@ -1,0 +1,48 @@
+# mesh-node-mcp configuration
+#
+# Copy this file to config.yaml and adjust it. Token values are read from the
+# environment variables named by `value_env`; never put the token itself here.
+
+server:
+  host: 0.0.0.0
+  port: 8080
+  path: /mcp
+
+auth:
+  tokens:
+    - name: desktop-agent
+      value_env: MESH_NODE_MCP_TOKEN
+
+# Directly connected nodes. Gateways listed here are always loaded at startup
+# and cannot be removed through MCP.
+gateways:
+  - id: home-gw
+    transport: tcp
+    host: 192.168.1.50
+    port: 4403
+  - id: desk-gw
+    transport: serial
+    # Prefer the stable /dev/serial/by-id/ path over /dev/ttyUSB0 or /dev/ttyACM0.
+    device: /dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0
+    read_only: true
+
+safety:
+  read_only: false
+  disabled_tools: []
+  confirmation_ttl_seconds: 120
+  mesh_rate_limit:
+    burst: 3
+    per_minute: 6
+
+discovery:
+  max_scan_prefix: 22
+  scan_concurrency: 64
+  connect_timeout_seconds: 1.5
+
+storage:
+  path: /data/mesh-node-mcp.db
+  message_retention_days: 30
+
+logging:
+  level: INFO
+  format: text
