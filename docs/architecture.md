@@ -36,7 +36,7 @@ mesh-node-mcp 是一個以容器形式發佈的常駐服務，透過 USB/Serial 
 | HTTP | `mcp` 內建的 Starlette 與 uvicorn | 傳輸層為 Streamable HTTP |
 | 認證 | 自行實作的 ASGI middleware | 靜態 Bearer token，可設定多組並命名 |
 | 設定 | YAML + pydantic v2 | 啟動時驗證，錯誤訊息指出欄位位置 |
-| 儲存 | SQLite（標準函式庫 `sqlite3`） | 版本化 SQL 遷移腳本 |
+| 儲存 | SQLite（標準函式庫 `sqlite3`） | 依序套用的遷移腳本，定義於 `storage/migrations.py` |
 | Serial 偵測 | `pyserial` `serial.tools.list_ports` | 搭配內建 USB VID/PID 對照表 |
 | 網段掃描 | `asyncio` + `ipaddress` | 不依賴外部掃描工具 |
 | 日誌 | 標準函式庫 `logging` | 輸出至 stdout，可選 JSON 格式 |
@@ -117,22 +117,36 @@ MCP 2026-07-28 協定版本改為無狀態設計，對本專案有以下影響�
 | `safety/risk.py` | 定義風險等級：`read`、`write`、`dangerous`。每個 service 操作都要宣告等級 |
 | `safety/policy.py` | 依設定檔判斷全域唯讀、閘道節點唯讀、韌體唯讀與停用工具 |
 | `safety/confirmation.py` | `dangerous` 操作第一次呼叫時回傳預覽與確認碼。確認碼綁定 token 名稱、操作名稱與參數雜湊，存於記憶體，時效預設 120 秒，只能使用一次 |
-| `safety/rate_limit.py` | 以閘道節點為單位的 token bucket，限制會送上 mesh 的操作 |
+| `safety/rate_limit.py` | 以閘道節點為單位的 token bucket，限制會送上 mesh 的操作；參數格式錯誤等在發送前即被拒絕的請求不消耗額度 |
 | `safety/redaction.py` | 回傳前遮蔽 PSK、私鑰等欄位 |
 
 每次寫入類操作不論成功或失敗，都寫入稽核紀錄（S-5）。
 
 ## 6. 資料儲存
 
-SQLite 資料庫位於 `/data/mesh-node-mcp.db`。資料庫存取集中於專屬執行緒，避免多執行緒共用連線。
+SQLite 資料庫位於 `/data/mesh-node-mcp.db`（WAL 模式）。服務共用單一連線，以鎖序列化存取，並在 worker 執行緒中執行，避免阻塞事件迴圈。啟動時依序套用尚未執行的遷移；若資料庫版本比目前程式新，拒絕啟動，不做修改。
 
 | 資料表 | 內容 |
 |---|---|
 | `schema_version` | 遷移版本 |
-| `gateways` | 透過 MCP 動態新增的閘道節點 |
-| `messages` | 收到與送出的文字訊息，依保留天數清除 |
+| `messages` | 收到與送出的文字訊息，依保留天數定期清除（每 6 小時） |
 | `audit_log` | 稽核紀錄 |
+| `gateways` | 透過 MCP 動態新增的閘道節點（C-3） |
 | `favorite_snapshots` | 遠端節點最愛清單影子資料（F-35） |
+
+### 6-1 訊息
+
+- 所有閘道節點收到的 `meshtastic.receive.text` 事件由 `MessageRecorder` 經記憶體佇列寫入資料庫，事件回呼不直接存取資料庫。
+- 節點在 client 重新連線時會重送暫存的訊息；以（閘道節點、發送節點、封包 id）的唯一索引去除重複。
+- 發送訊息時固定要求 ACK（`wantAck`），由韌體負責重送。`AckTracker` 監聽 `meshtastic.receive.routing` 事件，依 `requestId` 對應送出的封包，並短暫保留結果，避免 ACK 早於等待開始而遺失。
+- 送達狀態：閘道節點自身回報的無錯誤 routing 表示已聽到鄰居轉發（`relayed`）；來自目的節點的 routing 表示已送達（`delivered`）；帶有錯誤原因者為 `failed`；逾時未收到為 `no_ack`。廣播訊息以 `relayed` 為最終狀態。
+- 訊息文字上限為 200 bytes（UTF-8）。
+
+### 6-2 稽核紀錄
+
+- 會變更節點狀態或在 mesh 上發送的操作，無論成功、失敗或被拒絕，都寫入 `audit_log`。
+- 操作者為通過驗證的 token 名稱，由認證 middleware 寫入 ASGI scope，工具透過 request context 取得。
+- 稽核紀錄的參數不包含訊息內容，只記錄長度。
 
 ## 7. 設定檔
 
@@ -226,6 +240,7 @@ logging:
 │   │   ├── network_scan.py
 │   │   └── usb_ids.py
 │   ├── services/
+│   │   ├── audit.py             # 稽核紀錄
 │   │   ├── access.py            # 在閘道節點 worker 上執行並轉換錯誤
 │   │   ├── registry.py          # 服務集合，供 MCP 工具註冊使用
 │   │   ├── protobuf.py          # protobuf 轉換輔助
@@ -236,14 +251,14 @@ logging:
 │   │   ├── channels.py
 │   │   └── device_actions.py
 │   ├── safety/
+│   │   ├── policy.py            # 唯讀檢查
+│   │   ├── rate_limit.py        # mesh 發送速率限制
+│   │   ├── redaction.py         # 敏感欄位遮蔽
 │   │   ├── risk.py
-│   │   ├── confirmation.py
-│   │   ├── policy.py
-│   │   ├── rate_limit.py
-│   │   └── redaction.py
+│   │   └── confirmation.py
 │   ├── storage/
 │   │   ├── database.py
-│   │   ├── migrations/
+│   │   ├── migrations.py
 │   │   └── repositories.py
 │   └── mcp/
 │       ├── server.py

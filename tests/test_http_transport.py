@@ -10,10 +10,13 @@ import pytest
 import uvicorn
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
+from mcp.server.mcpserver import Context
+from mcp.types import TextContent
 
 from mesh_node_mcp.app import build_asgi_app
 from mesh_node_mcp.config import load_config
 from mesh_node_mcp.mcp.server import create_mcp_server
+from mesh_node_mcp.mcp.tools.common import principal_of
 from tests.fakes import make_services
 
 
@@ -38,7 +41,13 @@ def config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 def test_http_requires_token_and_serves_mcp(config) -> None:
     async def scenario() -> None:
-        app = build_asgi_app(config, create_mcp_server(make_services()))
+        mcp_server = create_mcp_server(make_services())
+
+        @mcp_server.tool(name="whoami")
+        async def whoami(ctx: Context) -> str:
+            return principal_of(ctx) or "unknown"
+
+        app = build_asgi_app(config, mcp_server)
         server = uvicorn.Server(
             uvicorn.Config(app, host="127.0.0.1", port=config.server.port, log_config=None)
         )
@@ -59,6 +68,10 @@ def test_http_requires_token_and_serves_mcp(config) -> None:
             async with authed, Client(transport) as client:
                 tools = await client.list_tools()
                 assert isinstance(tools.tools, list)
+                # The token name reaches tools so audit records can attribute operations.
+                who = await client.call_tool("whoami", {})
+                content = who.content[0]
+                assert isinstance(content, TextContent) and content.text == "tester"
 
             server.should_exit = True
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 from mcp.server import MCPServer
 
 from mesh_node_mcp import SERVER_NAME, __version__
-from mesh_node_mcp.mcp.tools import channels, config, gateways, nodes
+from mesh_node_mcp.mcp.tools import channels, config, gateways, messages, nodes
 from mesh_node_mcp.services.registry import Services
 
 INSTRUCTIONS = """\
@@ -26,4 +26,5 @@ def create_mcp_server(services: Services) -> MCPServer:
     nodes.register(server, services.nodes)
     channels.register(server, services.channels)
     config.register(server, services.node_config)
+    messages.register(server, services.messages)
     return server

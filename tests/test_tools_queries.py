@@ -36,11 +36,14 @@ def test_tools_are_listed_in_stable_order_and_marked_read_only() -> None:
             return (await client.list_tools()).tools
 
     tools = anyio.run(scenario)
-    assert [t.name for t in tools] == ["gateway_list", *QUERY_TOOLS]
+    assert [t.name for t in tools] == ["gateway_list", *QUERY_TOOLS, "message_send", "message_list"]
     for tool in tools:
-        assert tool.annotations is not None and tool.annotations.read_only_hint is True
+        assert tool.annotations is not None
         assert tool.output_schema is not None
-        assert "Risk: read-only" in (tool.description or "")
+        read_only = tool.name != "message_send"
+        assert tool.annotations.read_only_hint is read_only
+        expected = "Risk: read-only" if read_only else "Risk: write"
+        assert expected in (tool.description or "")
 
 
 def test_node_get_info_tool() -> None:
@@ -92,3 +95,22 @@ def test_expected_failures_are_reported_as_tool_errors() -> None:
     result = call("config_get", {"gateway": "gw", "sections": ["radio"]})
     assert result.is_error is True
     assert "invalid_argument" in result.content[0].text
+
+
+def test_message_tools() -> None:
+    server = create_mcp_server(make_services(DirectCaller({"gw": FakeInterface()})))
+
+    async def scenario() -> tuple[Any, Any, Any]:
+        async with Client(server) as client:
+            sent = await client.call_tool(
+                "message_send", {"gateway": "gw", "text": "hi", "wait_for_ack": False}
+            )
+            listed = await client.call_tool("message_list", {"gateway": "gw"})
+            too_long = await client.call_tool("message_send", {"gateway": "gw", "text": "x" * 250})
+            return sent, listed, too_long
+
+    sent, listed, too_long = anyio.run(scenario)
+    assert sent.is_error is False
+    assert sent.structured_content["delivery"] == "sent"
+    assert [m["text"] for m in listed.structured_content["messages"]] == ["hi"]
+    assert too_long.is_error is True and "200 bytes" in too_long.content[0].text

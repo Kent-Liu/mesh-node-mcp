@@ -30,6 +30,10 @@ class MeshInterfaceLike(Protocol):
 
     def getMyNodeInfo(self) -> dict[str, Any] | None: ...
 
+    def sendText(
+        self, text: str, *, destinationId: int | str, wantAck: bool, channelIndex: int
+    ) -> Any: ...
+
     def close(self) -> None: ...
 
 

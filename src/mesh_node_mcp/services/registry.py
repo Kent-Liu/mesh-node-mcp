@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 from mesh_node_mcp.services.channels import ChannelService
 from mesh_node_mcp.services.gateways import GatewayService
+from mesh_node_mcp.services.messages import MessageService
 from mesh_node_mcp.services.node_config import NodeConfigService
 from mesh_node_mcp.services.nodes import NodeService
 
@@ -14,3 +15,4 @@ class Services:
     nodes: NodeService
     channels: ChannelService
     node_config: NodeConfigService
+    messages: MessageService

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 
 import anyio
 import uvicorn
@@ -13,11 +14,16 @@ from mesh_node_mcp.config import AppConfig, resolve_tokens
 from mesh_node_mcp.gateway.manager import GatewayManager
 from mesh_node_mcp.health import health_file_path, heartbeat_loop
 from mesh_node_mcp.mcp.server import create_mcp_server
+from mesh_node_mcp.safety.rate_limit import MeshRateLimiter
+from mesh_node_mcp.services.audit import AuditLog
 from mesh_node_mcp.services.channels import ChannelService
 from mesh_node_mcp.services.gateways import GatewayService
+from mesh_node_mcp.services.messages import AckTracker, MessageRecorder, MessageService
 from mesh_node_mcp.services.node_config import NodeConfigService
 from mesh_node_mcp.services.nodes import NodeService
 from mesh_node_mcp.services.registry import Services
+from mesh_node_mcp.storage.database import Database
+from mesh_node_mcp.storage.repositories import delete_messages_before
 
 logger = logging.getLogger(__name__)
 
@@ -34,13 +40,30 @@ def build_asgi_app(config: AppConfig, mcp_server: MCPServer) -> ASGIApp:
     return BearerTokenMiddleware(starlette_app, tokens)
 
 
+RETENTION_INTERVAL_SECONDS = 6 * 3600
+
+
 async def serve(config: AppConfig) -> None:
+    database = Database(config.storage.path)
+    database.open()
     manager = GatewayManager(config)
+    recorder = MessageRecorder(database)
+    acks = AckTracker()
+    manager.add_listener(recorder.on_event)
+    manager.add_listener(acks.on_event)
     services = Services(
         gateways=GatewayService(manager),
         nodes=NodeService(manager),
         channels=ChannelService(manager),
         node_config=NodeConfigService(manager),
+        messages=MessageService(
+            manager,
+            manager,
+            database,
+            acks,
+            MeshRateLimiter(config.safety.mesh_rate_limit),
+            AuditLog(database),
+        ),
     )
     mcp_server = create_mcp_server(services)
     app = build_asgi_app(config, mcp_server)
@@ -61,8 +84,22 @@ async def serve(config: AppConfig) -> None:
         config.server.port,
         config.server.path,
     )
-    async with anyio.create_task_group() as tg:
-        tg.start_soon(heartbeat_loop, health_file_path())
-        tg.start_soon(manager.run)
-        await server.serve()
-        tg.cancel_scope.cancel()
+    try:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(heartbeat_loop, health_file_path())
+            tg.start_soon(recorder.run)
+            tg.start_soon(retention_loop, database, config.storage.message_retention_days)
+            tg.start_soon(manager.run)
+            await server.serve()
+            tg.cancel_scope.cancel()
+    finally:
+        database.close()
+
+
+async def retention_loop(database: Database, retention_days: int) -> None:
+    while True:
+        cutoff = int(time.time()) - retention_days * 86400
+        removed = await database.run(lambda conn, c=cutoff: delete_messages_before(conn, c))
+        if removed:
+            logger.info("removed %d messages older than %d days", removed, retention_days)
+        await anyio.sleep(RETENTION_INTERVAL_SECONDS)

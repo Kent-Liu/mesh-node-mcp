@@ -1,0 +1,166 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from dataclasses import dataclass
+from typing import Any, Literal
+
+type Direction = Literal["in", "out"]
+type AuditOutcome = Literal["success", "failure", "rejected"]
+
+
+@dataclass(frozen=True, slots=True)
+class MessageRecord:
+    gateway_id: str
+    direction: Direction
+    packet_id: int | None
+    from_num: int
+    to_num: int
+    channel_index: int
+    text: str
+    time: int
+    rx_snr: float | None = None
+    rx_rssi: int | None = None
+    hop_start: int | None = None
+    hop_limit: int | None = None
+    via_mqtt: bool = False
+    delivery: str | None = None
+    error_reason: str | None = None
+    principal: str | None = None
+    id: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MessageQuery:
+    gateway_id: str
+    channel_index: int | None = None
+    node_num: int | None = None
+    direction: Direction | None = None
+    since: int | None = None
+    limit: int = 50
+
+
+def insert_message(conn: sqlite3.Connection, record: MessageRecord) -> int | None:
+    """Insert a message; returns None when an identical incoming packet is already stored."""
+    cursor = conn.execute(
+        """
+        INSERT OR IGNORE INTO messages (
+            gateway_id, direction, packet_id, from_num, to_num, channel_index, text, time,
+            rx_snr, rx_rssi, hop_start, hop_limit, via_mqtt, delivery, error_reason, principal
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            record.gateway_id,
+            record.direction,
+            record.packet_id,
+            record.from_num,
+            record.to_num,
+            record.channel_index,
+            record.text,
+            record.time,
+            record.rx_snr,
+            record.rx_rssi,
+            record.hop_start,
+            record.hop_limit,
+            int(record.via_mqtt),
+            record.delivery,
+            record.error_reason,
+            record.principal,
+        ),
+    )
+    return cursor.lastrowid if cursor.rowcount == 1 else None
+
+
+def update_delivery(
+    conn: sqlite3.Connection, message_id: int, delivery: str, error_reason: str | None
+) -> None:
+    conn.execute(
+        "UPDATE messages SET delivery = ?, error_reason = ? WHERE id = ?",
+        (delivery, error_reason, message_id),
+    )
+
+
+def query_messages(conn: sqlite3.Connection, query: MessageQuery) -> list[MessageRecord]:
+    clauses = ["gateway_id = ?"]
+    params: list[Any] = [query.gateway_id]
+    if query.channel_index is not None:
+        clauses.append("channel_index = ?")
+        params.append(query.channel_index)
+    if query.node_num is not None:
+        clauses.append("(from_num = ? OR to_num = ?)")
+        params.extend([query.node_num, query.node_num])
+    if query.direction is not None:
+        clauses.append("direction = ?")
+        params.append(query.direction)
+    if query.since is not None:
+        clauses.append("time >= ?")
+        params.append(query.since)
+    params.append(query.limit)
+    rows = conn.execute(
+        f"SELECT * FROM messages WHERE {' AND '.join(clauses)} ORDER BY time DESC, id DESC LIMIT ?",
+        params,
+    ).fetchall()
+    return [_message_from_row(row) for row in rows]
+
+
+def delete_messages_before(conn: sqlite3.Connection, cutoff: int) -> int:
+    return conn.execute("DELETE FROM messages WHERE time < ?", (cutoff,)).rowcount
+
+
+def insert_audit(
+    conn: sqlite3.Connection,
+    *,
+    time: int,
+    principal: str | None,
+    action: str,
+    gateway_id: str | None,
+    target: str | None,
+    parameters: dict[str, Any] | None,
+    outcome: AuditOutcome,
+    detail: str | None,
+) -> int:
+    cursor = conn.execute(
+        """
+        INSERT INTO audit_log (
+            time, principal, action, gateway_id, target, parameters, outcome, detail
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            time,
+            principal,
+            action,
+            gateway_id,
+            target,
+            json.dumps(parameters, ensure_ascii=False, sort_keys=True) if parameters else None,
+            outcome,
+            detail,
+        ),
+    )
+    return int(cursor.lastrowid or 0)
+
+
+def recent_audit(conn: sqlite3.Connection, limit: int = 50) -> list[dict[str, Any]]:
+    rows = conn.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    return [dict(row) for row in rows]
+
+
+def _message_from_row(row: sqlite3.Row) -> MessageRecord:
+    return MessageRecord(
+        id=row["id"],
+        gateway_id=row["gateway_id"],
+        direction=row["direction"],
+        packet_id=row["packet_id"],
+        from_num=row["from_num"],
+        to_num=row["to_num"],
+        channel_index=row["channel_index"],
+        text=row["text"],
+        time=row["time"],
+        rx_snr=row["rx_snr"],
+        rx_rssi=row["rx_rssi"],
+        hop_start=row["hop_start"],
+        hop_limit=row["hop_limit"],
+        via_mqtt=bool(row["via_mqtt"]),
+        delivery=row["delivery"],
+        error_reason=row["error_reason"],
+        principal=row["principal"],
+    )

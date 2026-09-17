@@ -25,7 +25,12 @@ from mesh_node_mcp.gateway.connection import (
     open_interface,
     read_identity,
 )
-from mesh_node_mcp.gateway.events import TOPIC_CONNECTION_LOST, EventBridge, MeshEvent
+from mesh_node_mcp.gateway.events import (
+    TOPIC_CONNECTION_LOST,
+    EventBridge,
+    EventListener,
+    MeshEvent,
+)
 from mesh_node_mcp.gateway.firmware import is_supported, parse_firmware_version
 from mesh_node_mcp.gateway.models import (
     ConnectionState,
@@ -93,6 +98,7 @@ class GatewayManager:
         self._factory = interface_factory
         self._backoff = backoff
         self._bridge: EventBridge | None = None
+        self._listeners: list[EventListener] = []
         self._gateways: dict[str, _Gateway] = {
             endpoint.id: _Gateway(
                 endpoint=endpoint, source="config", worker=GatewayWorker(endpoint.id)
@@ -104,6 +110,8 @@ class GatewayManager:
         """Supervise all gateways until cancelled, then close every connection."""
         self._bridge = EventBridge(asyncio.get_running_loop())
         self._bridge.add_listener(self._on_event)
+        for listener in self._listeners:
+            self._bridge.add_listener(listener)
         self._bridge.start()
         try:
             async with anyio.create_task_group() as tg:
@@ -116,6 +124,10 @@ class GatewayManager:
                     gateway.state = ConnectionState.STOPPED
                     gateway.worker.stop()
             self._bridge.stop()
+
+    def add_listener(self, listener: EventListener) -> None:
+        """Receive events from all gateways; must be called before run()."""
+        self._listeners.append(listener)
 
     def list_status(self) -> list[GatewayStatus]:
         return [self._status(gateway) for gateway in self._gateways.values()]

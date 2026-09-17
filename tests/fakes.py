@@ -14,14 +14,19 @@ from typing import Any
 from meshtastic.protobuf import channel_pb2, config_pb2, localonly_pb2, mesh_pb2
 from pubsub import pub
 
+from mesh_node_mcp.config import RateLimitConfig
 from mesh_node_mcp.gateway.connection import GatewayEndpoint
 from mesh_node_mcp.gateway.manager import GatewayNotFoundError
-from mesh_node_mcp.gateway.models import GatewayStatus
+from mesh_node_mcp.gateway.models import ConnectionState, GatewayStatus
+from mesh_node_mcp.safety.rate_limit import MeshRateLimiter
+from mesh_node_mcp.services.audit import AuditLog
 from mesh_node_mcp.services.channels import ChannelService
 from mesh_node_mcp.services.gateways import GatewayService
+from mesh_node_mcp.services.messages import AckTracker, MessageService
 from mesh_node_mcp.services.node_config import NodeConfigService
 from mesh_node_mcp.services.nodes import NodeService
 from mesh_node_mcp.services.registry import Services
+from mesh_node_mcp.storage.database import IN_MEMORY, Database
 
 GATEWAY_NUM = 0xA1B2C3D4
 NOW_EPOCH = 1_789_600_000  # 2026-09-16T23:06:40Z
@@ -152,6 +157,25 @@ class FakeInterface:
         self.isConnected.set()
         self.closed = False
         self.close_thread: str | None = None
+        self.sent: list[dict[str, Any]] = []
+        self.next_packet_id = 0x1000
+        self.on_send: Callable[[int, dict[str, Any]], None] | None = None
+
+    def sendText(
+        self, text: str, *, destinationId: int | str, wantAck: bool, channelIndex: int
+    ) -> mesh_pb2.MeshPacket:
+        packet_id = self.next_packet_id
+        self.next_packet_id += 1
+        call = {
+            "text": text,
+            "destinationId": destinationId,
+            "wantAck": wantAck,
+            "channelIndex": channelIndex,
+        }
+        self.sent.append(call)
+        if self.on_send is not None:
+            self.on_send(packet_id, call)
+        return mesh_pb2.MeshPacket(id=packet_id)
 
     def getMyNodeInfo(self) -> dict[str, Any] | None:
         return self.nodes.get(f"!{self.myInfo.my_node_num:08x}")
@@ -217,14 +241,64 @@ class StaticStatusSource:
     def list_status(self) -> list[GatewayStatus]:
         return self.statuses
 
+    def get_status(self, gateway_id: str) -> GatewayStatus:
+        for status in self.statuses:
+            if status.id == gateway_id:
+                return status
+        raise GatewayNotFoundError(gateway_id)
+
+
+def connected_status(
+    gateway_id: str, *, read_only_reasons: list[Any] | None = None
+) -> GatewayStatus:
+    reasons = read_only_reasons or []
+    return GatewayStatus(
+        id=gateway_id,
+        transport="tcp",
+        address="192.0.2.10:4403",
+        source="config",
+        state=ConnectionState.CONNECTED,
+        read_only=bool(reasons),
+        read_only_reasons=reasons,
+    )
+
+
+@dataclass
+class MessageFixture:
+    service: MessageService
+    database: Database
+    acks: AckTracker
+    limiter: MeshRateLimiter
+
+
+def make_message_service(
+    caller: DirectCaller,
+    statuses: list[GatewayStatus],
+    *,
+    rate_limit: RateLimitConfig | None = None,
+    database: Database | None = None,
+) -> MessageFixture:
+    if database is None:
+        database = Database(IN_MEMORY)
+        database.open()
+    acks = AckTracker()
+    limiter = MeshRateLimiter(rate_limit or RateLimitConfig(burst=100, per_minute=100))
+    service = MessageService(
+        caller, StaticStatusSource(statuses), database, acks, limiter, AuditLog(database)
+    )
+    return MessageFixture(service, database, acks, limiter)
+
 
 def make_services(
     caller: DirectCaller | None = None, statuses: list[GatewayStatus] | None = None
 ) -> Services:
     caller = caller or DirectCaller({})
+    if statuses is None:
+        statuses = [connected_status(gateway_id) for gateway_id in caller.interfaces]
     return Services(
         gateways=GatewayService(StaticStatusSource(statuses)),
         nodes=NodeService(caller),
         channels=ChannelService(caller),
         node_config=NodeConfigService(caller),
+        messages=make_message_service(caller, statuses).service,
     )
