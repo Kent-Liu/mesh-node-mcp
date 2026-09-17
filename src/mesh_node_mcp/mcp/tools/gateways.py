@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-from mcp.server import MCPServer
-from mcp.types import ToolAnnotations
 from pydantic import BaseModel
 
 from mesh_node_mcp.gateway.firmware import MIN_SUPPORTED_FIRMWARE, format_version
 from mesh_node_mcp.gateway.models import GatewayStatus
+from mesh_node_mcp.mcp.tools.common import ToolRegistrar, ToolSpec
+from mesh_node_mcp.safety.risk import Risk
 from mesh_node_mcp.services.gateways import GatewayService
 
 
@@ -30,15 +30,18 @@ Risk: read-only. Does not transmit on the mesh.
 """
 
 
-def register(server: MCPServer, service: GatewayService) -> None:
-    @server.tool(
-        name="gateway_list",
-        title="List gateways",
-        description=GATEWAY_LIST_DESCRIPTION,
-        annotations=ToolAnnotations(
-            read_only_hint=True, idempotent_hint=True, open_world_hint=False
-        ),
-    )
+GATEWAY_LIST = ToolSpec(
+    name="gateway_list",
+    title="List gateways",
+    description=GATEWAY_LIST_DESCRIPTION,
+    risk=Risk.READ,
+)
+
+SPECS = (GATEWAY_LIST,)
+
+
+def register(tools: ToolRegistrar, service: GatewayService) -> None:
+    @tools.tool(GATEWAY_LIST)
     async def gateway_list() -> GatewayListResult:
         return GatewayListResult(
             gateways=service.list_gateways(),

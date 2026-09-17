@@ -65,7 +65,7 @@ async def serve(config: AppConfig) -> None:
             AuditLog(database),
         ),
     )
-    mcp_server = create_mcp_server(services)
+    mcp_server = create_mcp_server(services, config.safety)
     app = build_asgi_app(config, mcp_server)
     uvicorn_config = uvicorn.Config(
         app,

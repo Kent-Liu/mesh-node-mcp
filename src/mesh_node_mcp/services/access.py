@@ -8,10 +8,26 @@ from typing import Protocol
 from mesh_node_mcp.errors import ToolFailure
 from mesh_node_mcp.gateway.connection import MeshInterfaceLike
 from mesh_node_mcp.gateway.manager import GatewayNotConnectedError, GatewayNotFoundError
+from mesh_node_mcp.gateway.models import GatewayStatus
 from mesh_node_mcp.gateway.worker import WorkerTimeoutError
 
 # Reads of state the SDK already holds in memory; no round trip to the node.
 LOCAL_READ_TIMEOUT_SECONDS = 10.0
+
+
+class GatewayStatusLookup(Protocol):
+    def get_status(self, gateway_id: str) -> GatewayStatus: ...
+
+
+def lookup_status(statuses: GatewayStatusLookup, gateway_id: str) -> GatewayStatus:
+    try:
+        return statuses.get_status(gateway_id)
+    except GatewayNotFoundError:
+        raise ToolFailure(
+            "gateway_not_found",
+            f"no gateway with id '{gateway_id}'",
+            hint="Call gateway_list to see the available gateway ids.",
+        ) from None
 
 
 class GatewayCaller(Protocol):

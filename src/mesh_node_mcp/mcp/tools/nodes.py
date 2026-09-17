@@ -2,10 +2,10 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from mcp.server import MCPServer
 from pydantic import Field
 
-from mesh_node_mcp.mcp.tools.common import READ_ONLY_LOCAL, GatewayArg, reported_failures
+from mesh_node_mcp.mcp.tools.common import GatewayArg, ToolRegistrar, ToolSpec, reported_failures
+from mesh_node_mcp.safety.risk import Risk
 from mesh_node_mcp.services.nodes import (
     GatewayNodeInfo,
     NodeListResult,
@@ -51,23 +51,41 @@ NodeRefArg = Annotated[
 ]
 
 
-def register(server: MCPServer, service: NodeService) -> None:
-    @server.tool(
-        name="node_get_info",
-        title="Get gateway node info",
-        description=NODE_GET_INFO_DESCRIPTION,
-        annotations=READ_ONLY_LOCAL,
-    )
+NODE_GET_INFO = ToolSpec(
+    name="node_get_info",
+    title="Get gateway node info",
+    description=NODE_GET_INFO_DESCRIPTION,
+    risk=Risk.READ,
+)
+
+NODE_LIST = ToolSpec(
+    name="node_list",
+    title="List nodes",
+    description=NODE_LIST_DESCRIPTION,
+    risk=Risk.READ,
+)
+
+TELEMETRY_GET = ToolSpec(
+    name="telemetry_get",
+    title="Get latest telemetry",
+    description=TELEMETRY_GET_DESCRIPTION,
+    risk=Risk.READ,
+)
+
+SPECS = (
+    NODE_GET_INFO,
+    NODE_LIST,
+    TELEMETRY_GET,
+)
+
+
+def register(tools: ToolRegistrar, service: NodeService) -> None:
+    @tools.tool(NODE_GET_INFO)
     async def node_get_info(gateway: GatewayArg) -> GatewayNodeInfo:
         with reported_failures():
             return await service.gateway_info(gateway)
 
-    @server.tool(
-        name="node_list",
-        title="List nodes",
-        description=NODE_LIST_DESCRIPTION,
-        annotations=READ_ONLY_LOCAL,
-    )
+    @tools.tool(NODE_LIST)
     async def node_list(
         gateway: GatewayArg,
         favorites_only: Annotated[bool, Field(description="Only favorite nodes")] = False,
@@ -90,12 +108,7 @@ def register(server: MCPServer, service: NodeService) -> None:
                 limit=limit,
             )
 
-    @server.tool(
-        name="telemetry_get",
-        title="Get latest telemetry",
-        description=TELEMETRY_GET_DESCRIPTION,
-        annotations=READ_ONLY_LOCAL,
-    )
+    @tools.tool(TELEMETRY_GET)
     async def telemetry_get(gateway: GatewayArg, node: NodeRefArg) -> TelemetrySnapshot:
         with reported_failures():
             return await service.telemetry(gateway, node)

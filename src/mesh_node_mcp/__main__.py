@@ -38,6 +38,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         config = load_config(path)
         resolve_tokens(config.auth)
+        from mesh_node_mcp.mcp.tools import validate_disabled_tools
+
+        validate_disabled_tools(config.safety)
     except ConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Literal, Protocol
+from typing import Any, Literal
 
 import anyio
 from pydantic import BaseModel, Field
@@ -16,11 +16,14 @@ from pydantic import BaseModel, Field
 from mesh_node_mcp.errors import ToolFailure
 from mesh_node_mcp.gateway.connection import MeshInterfaceLike
 from mesh_node_mcp.gateway.events import MeshEvent
-from mesh_node_mcp.gateway.manager import GatewayNotFoundError
-from mesh_node_mcp.gateway.models import GatewayStatus
 from mesh_node_mcp.safety.policy import ensure_writable
 from mesh_node_mcp.safety.rate_limit import MeshRateLimiter
-from mesh_node_mcp.services.access import GatewayCaller, call_gateway
+from mesh_node_mcp.services.access import (
+    GatewayCaller,
+    GatewayStatusLookup,
+    call_gateway,
+    lookup_status,
+)
 from mesh_node_mcp.services.audit import AuditLog
 from mesh_node_mcp.services.nodes import resolve_node, snapshot_nodes
 from mesh_node_mcp.storage.database import Database
@@ -55,10 +58,6 @@ DELIVERY_DESCRIPTION = (
     "prove delivery); delivered: the destination acknowledged it; failed: the node reported "
     "an error (see error_reason); no_ack: nothing was heard before the timeout"
 )
-
-
-class GatewayStatusLookup(Protocol):
-    def get_status(self, gateway_id: str) -> GatewayStatus: ...
 
 
 class SendResult(BaseModel):
@@ -264,7 +263,7 @@ class MessageService:
         parameters = {"channel_index": channel_index, "to": to, "text_bytes": len(text.encode())}
         try:
             validate_text(text)
-            ensure_writable(self._status(gateway))
+            ensure_writable(lookup_status(self._statuses, gateway))
             plan = await call_gateway(
                 self._caller, gateway, lambda i: plan_send(i, channel_index, to)
             )
@@ -351,7 +350,7 @@ class MessageService:
         since_minutes: int | None = None,
         limit: int = 50,
     ) -> MessageListResult:
-        self._status(gateway)
+        lookup_status(self._statuses, gateway)
         nodes: dict[str, dict[str, Any]] = {}
         try:
             nodes, _ = await call_gateway(self._caller, gateway, snapshot_nodes)
@@ -371,16 +370,6 @@ class MessageService:
         names = {int(n["num"]): (n.get("user") or {}).get("longName") for n in nodes.values()}
         items = [_message_item(record, names) for record in records]
         return MessageListResult(gateway=gateway, returned=len(items), messages=items)
-
-    def _status(self, gateway: str) -> GatewayStatus:
-        try:
-            return self._statuses.get_status(gateway)
-        except GatewayNotFoundError:
-            raise ToolFailure(
-                "gateway_not_found",
-                f"no gateway with id '{gateway}'",
-                hint="Call gateway_list to see the available gateway ids.",
-            ) from None
 
 
 def validate_text(text: str) -> None:

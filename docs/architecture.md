@@ -110,17 +110,48 @@ MCP 2026-07-28 協定版本改為無狀態設計，對本專案有以下影響�
 
 ## 5. 安全層
 
-安全檢查集中在 `services` 層執行，MCP 工具層不直接呼叫 `gateway`，以確保所有入口都經過相同的檢查。
+安全檢查集中在 `services` 層與工具註冊時執行，MCP 工具層不直接呼叫 `gateway`，以確保所有入口都經過相同的檢查。
+
+### 5-1 風險等級
+
+每個工具在 `ToolSpec` 宣告風險等級，註冊時據此設定 MCP tool annotations，並檢查工具說明中含有對應的風險文字。
+
+| 等級 | 範圍 | annotations | 行為 |
+|---|---|---|---|
+| `read` | 讀取狀態 | `readOnlyHint` | 不受唯讀限制 |
+| `write` | 變更節點狀態或在 mesh 上發送 | `destructiveHint: false` | 唯讀閘道節點拒絕 |
+| `dangerous` | 可能使節點脫離 mesh 或遺失資料（重新開機、恢復原廠設定、radio 或金鑰變更） | `destructiveHint: true` | 另需兩段式確認 |
+
+### 5-2 營運者政策
+
+- `safety.disabled_tools` 列出的工具不註冊，Agent 看不到；名稱不存在時，啟動與 `check-config` 皆回報設定錯誤。
+- `safety.read_only` 為真時只註冊 `read` 工具。
+- 閘道節點層級的唯讀（設定或韌體版本）無法在註冊時判斷，於工具執行時拒絕（錯誤代碼 `read_only`）。
+
+### 5-3 變更流程
+
+變更節點的工具一律經過 `OperationRunner`，依序執行：
+
+1. 查詢閘道節點，唯讀則拒絕。
+2. 讀取目前值並計算變更（`safety/diff.py`），只列出實際不同的欄位，回傳「目前值 → 新值」。
+3. 沒有任何變更時回傳 `no_change`，不執行也不記錄稽核。
+4. `dangerous` 操作：未帶確認碼時只回傳預覽、確認碼與有效秒數（`confirmation_required`），不做任何變更；帶確認碼時驗證後才執行。
+5. 執行並寫入稽核紀錄（成功、失敗或被拒絕）。
+
+確認碼（`safety/confirmation.py`）：
+
+- 綁定 token 名稱、操作名稱、閘道節點與參數雜湊（參數順序不影響雜湊）。
+- 時效預設 120 秒（`safety.confirmation_ttl_seconds`），只能使用一次；驗證不符時該確認碼同時作廢。
+- 存於記憶體，服務重新啟動後失效。
+- 依 MCP 無狀態設計，確認碼以一般工具參數傳遞；預覽以正常結果回傳（非錯誤），`next_step` 指示 Agent 先向使用者展示並取得同意。
+
+### 5-4 其他元件
 
 | 元件 | 職責 |
 |---|---|
-| `safety/risk.py` | 定義風險等級：`read`、`write`、`dangerous`。每個 service 操作都要宣告等級 |
-| `safety/policy.py` | 依設定檔判斷全域唯讀、閘道節點唯讀、韌體唯讀與停用工具 |
-| `safety/confirmation.py` | `dangerous` 操作第一次呼叫時回傳預覽與確認碼。確認碼綁定 token 名稱、操作名稱與參數雜湊，存於記憶體，時效預設 120 秒，只能使用一次 |
+| `safety/policy.py` | 唯讀檢查與原因說明 |
 | `safety/rate_limit.py` | 以閘道節點為單位的 token bucket，限制會送上 mesh 的操作；參數格式錯誤等在發送前即被拒絕的請求不消耗額度 |
-| `safety/redaction.py` | 回傳前遮蔽 PSK、私鑰等欄位 |
-
-每次寫入類操作不論成功或失敗，都寫入稽核紀錄（S-5）。
+| `safety/redaction.py` | 回傳前遮蔽私鑰、Wi-Fi 密碼、MQTT 密碼 |
 
 ## 6. 資料儲存
 
@@ -201,7 +232,7 @@ logging:
 - 工具名稱、描述與參數說明使用英文，描述中註明風險等級與副作用。
 - 所有需要指定節點的工具都帶 `gateway` 參數，並保留選填的 `target_node`。
 - 回傳採用 `structuredContent`，同時提供簡短文字摘要，供不支援結構化結果的 client 使用。
-- 錯誤以明確的錯誤類型回傳，例如 `gateway_not_connected`、`read_only`、`confirmation_required`、`firmware_unsupported`、`rate_limited`，並附帶建議的下一步。預期錯誤在 services 層以 `ToolFailure` 表示，工具層轉為 MCP 工具錯誤（`isError: true`），文字格式為 `代碼: 訊息 Hint: 建議`。
+- 錯誤以明確的錯誤類型回傳，例如 `gateway_not_connected`、`read_only`、`rate_limited`、`confirmation_invalid`、`confirmation_expired`、`confirmation_mismatch`，並附帶建議的下一步。預期錯誤在 services 層以 `ToolFailure` 表示，工具層轉為 MCP 工具錯誤（`isError: true`），文字格式為 `代碼: 訊息 Hint: 建議`。
 - 查詢類工具只讀取 SDK 已保存在記憶體中的狀態（NodeDB、連線時取得的設定），不在 mesh 上發送封包。NodeDB 由 SDK 讀取執行緒持續更新，讀取時在 worker 執行緒上複製一份快照。
 - channel 資訊只回傳金鑰類型（`none`、`default_key`、`default_key_variant`、`aes128`、`aes256`），不回傳金鑰與 channel URL。
 
@@ -242,6 +273,7 @@ logging:
 │   │   └── usb_ids.py
 │   ├── services/
 │   │   ├── audit.py             # 稽核紀錄
+│   │   ├── operations.py        # 變更流程（唯讀、差異、確認、稽核）
 │   │   ├── access.py            # 在閘道節點 worker 上執行並轉換錯誤
 │   │   ├── registry.py          # 服務集合，供 MCP 工具註冊使用
 │   │   ├── protobuf.py          # protobuf 轉換輔助
@@ -252,11 +284,12 @@ logging:
 │   │   ├── channels.py
 │   │   └── device_actions.py
 │   ├── safety/
+│   │   ├── risk.py              # 風險等級與 tool annotations
+│   │   ├── confirmation.py      # 兩段式確認碼
+│   │   ├── diff.py              # 目前值與新值差異
 │   │   ├── policy.py            # 唯讀檢查
 │   │   ├── rate_limit.py        # mesh 發送速率限制
-│   │   ├── redaction.py         # 敏感欄位遮蔽
-│   │   ├── risk.py
-│   │   └── confirmation.py
+│   │   └── redaction.py         # 敏感欄位遮蔽
 │   ├── storage/
 │   │   ├── database.py
 │   │   ├── migrations.py

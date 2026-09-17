@@ -1,0 +1,24 @@
+from __future__ import annotations
+
+from mesh_node_mcp.config import ConfigError, SafetyConfig
+from mesh_node_mcp.mcp.tools import channels, config, gateways, messages, nodes
+from mesh_node_mcp.mcp.tools.common import ToolSpec
+
+# Order of tools/list; the protocol asks for a stable order.
+ALL_SPECS: tuple[ToolSpec, ...] = (
+    *gateways.SPECS,
+    *nodes.SPECS,
+    *channels.SPECS,
+    *config.SPECS,
+    *messages.SPECS,
+)
+
+
+def validate_disabled_tools(safety: SafetyConfig) -> None:
+    known = {spec.name for spec in ALL_SPECS}
+    unknown = sorted(set(safety.disabled_tools) - known)
+    if unknown:
+        raise ConfigError(
+            f"safety.disabled_tools contains unknown tool names: {', '.join(unknown)}. "
+            f"Known tools: {', '.join(sorted(known))}"
+        )

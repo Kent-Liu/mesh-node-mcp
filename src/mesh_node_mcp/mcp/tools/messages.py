@@ -2,17 +2,17 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
 from pydantic import Field
 
 from mesh_node_mcp.mcp.tools.common import (
-    MESH_TRANSMIT,
-    READ_ONLY_LOCAL,
     GatewayArg,
+    ToolRegistrar,
+    ToolSpec,
     principal_of,
     reported_failures,
 )
+from mesh_node_mcp.safety.risk import Risk
 from mesh_node_mcp.services.messages import (
     MAX_TEXT_BYTES,
     MessageListResult,
@@ -43,13 +43,28 @@ Risk: read-only. Reads this service's message history; nothing is sent on the me
 """
 
 
-def register(server: MCPServer, service: MessageService) -> None:
-    @server.tool(
-        name="message_send",
-        title="Send text message",
-        description=MESSAGE_SEND_DESCRIPTION,
-        annotations=MESH_TRANSMIT,
-    )
+MESSAGE_SEND = ToolSpec(
+    name="message_send",
+    title="Send text message",
+    description=MESSAGE_SEND_DESCRIPTION,
+    risk=Risk.WRITE,
+)
+
+MESSAGE_LIST = ToolSpec(
+    name="message_list",
+    title="List messages",
+    description=MESSAGE_LIST_DESCRIPTION,
+    risk=Risk.READ,
+)
+
+SPECS = (
+    MESSAGE_SEND,
+    MESSAGE_LIST,
+)
+
+
+def register(tools: ToolRegistrar, service: MessageService) -> None:
+    @tools.tool(MESSAGE_SEND)
     async def message_send(
         gateway: GatewayArg,
         text: Annotated[str, Field(min_length=1, description="Message text")],
@@ -84,12 +99,7 @@ def register(server: MCPServer, service: MessageService) -> None:
                 principal=principal_of(ctx),
             )
 
-    @server.tool(
-        name="message_list",
-        title="List messages",
-        description=MESSAGE_LIST_DESCRIPTION,
-        annotations=READ_ONLY_LOCAL,
-    )
+    @tools.tool(MESSAGE_LIST)
     async def message_list(
         gateway: GatewayArg,
         channel_index: Annotated[

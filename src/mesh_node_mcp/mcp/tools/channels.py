@@ -2,10 +2,10 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from mcp.server import MCPServer
 from pydantic import Field
 
-from mesh_node_mcp.mcp.tools.common import READ_ONLY_LOCAL, GatewayArg, reported_failures
+from mesh_node_mcp.mcp.tools.common import GatewayArg, ToolRegistrar, ToolSpec, reported_failures
+from mesh_node_mcp.safety.risk import Risk
 from mesh_node_mcp.services.channels import ChannelListResult, ChannelService
 
 CHANNEL_LIST_DESCRIPTION = """\
@@ -19,13 +19,18 @@ Risk: read-only. Uses state already held by the service; nothing is sent on the 
 """
 
 
-def register(server: MCPServer, service: ChannelService) -> None:
-    @server.tool(
-        name="channel_list",
-        title="List channels",
-        description=CHANNEL_LIST_DESCRIPTION,
-        annotations=READ_ONLY_LOCAL,
-    )
+CHANNEL_LIST = ToolSpec(
+    name="channel_list",
+    title="List channels",
+    description=CHANNEL_LIST_DESCRIPTION,
+    risk=Risk.READ,
+)
+
+SPECS = (CHANNEL_LIST,)
+
+
+def register(tools: ToolRegistrar, service: ChannelService) -> None:
+    @tools.tool(CHANNEL_LIST)
     async def channel_list(
         gateway: GatewayArg,
         include_disabled: Annotated[
