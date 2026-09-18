@@ -1,0 +1,226 @@
+# mesh-node-mcp
+
+[繁體中文](README.zh-TW.md)
+
+An MCP (Model Context Protocol) server for managing Meshtastic nodes. It keeps
+long-lived connections to one or more nodes over TCP or USB serial and lets any
+MCP-capable AI agent query them, send messages, change settings and find new
+nodes, with safety checks in between.
+
+It uses the official `meshtastic` Python package directly instead of wrapping
+the CLI, and ships as a container image for amd64 and arm64.
+
+- Several directly connected nodes ("gateways") in one service, each with its
+  own command queue and automatic reconnect
+- Read tools answer from the state the node already sent, without transmitting
+- Writes show a "current → new" diff; dangerous changes need a one-time
+  confirmation code
+- Read-only mode, per-tool disabling, mesh rate limiting and an audit log
+- Streamable HTTP transport with bearer tokens
+
+Requires node firmware 2.7.15 or later. Older nodes connect in read-only mode.
+
+## Quick start
+
+You need Docker with Compose, and a node reachable over TCP (Wi-Fi or Ethernet,
+port 4403) or plugged in over USB on a Linux host.
+
+```sh
+git clone https://github.com/OWNER/mesh-node-mcp.git
+cd mesh-node-mcp
+
+cp config/config.example.yaml config/config.yaml
+# Edit config/config.yaml: set your node's address under `gateways` and remove
+# the example entries you do not need.
+
+echo "MESH_NODE_MCP_TOKEN=$(openssl rand -hex 32)" > .env
+docker compose -f compose/compose.yaml --env-file .env up -d
+docker compose -f compose/compose.yaml logs -f
+```
+
+The MCP endpoint is `http://<host>:8080/mcp`. Check the configuration without
+starting the service:
+
+```sh
+docker compose -f compose/compose.yaml --env-file .env run --rm mesh-node-mcp check-config
+```
+
+Upgrade:
+
+```sh
+docker compose -f compose/compose.yaml --env-file .env pull
+docker compose -f compose/compose.yaml --env-file .env up -d
+```
+
+Configuration is mounted from `config/`, and the database (messages, audit
+log, gateways added at runtime) lives in the `mesh-node-mcp-data` volume, so
+upgrades keep both.
+
+See [docs/deployment.md](docs/deployment.md) for USB serial on each platform,
+network exposure and troubleshooting.
+
+## Connecting an MCP client
+
+Point the client at the endpoint with the Streamable HTTP transport and send
+the token as a bearer token. The exact configuration format depends on the
+client; a common form is:
+
+```json
+{
+  "mcpServers": {
+    "mesh-node": {
+      "type": "http",
+      "url": "http://192.168.1.20:8080/mcp",
+      "headers": { "Authorization": "Bearer <token from .env>" }
+    }
+  }
+}
+```
+
+The service speaks plain HTTP. When the agent runs on another machine, put it
+behind a VPN such as Tailscale or a reverse proxy with TLS rather than exposing
+port 8080 to the internet.
+
+## Tools
+
+Risk levels: `read` never changes anything; `write` changes a node or
+transmits on the mesh and is refused on read-only gateways; `dangerous` can
+take a node off the mesh or lose data and additionally needs a confirmation
+code. Some tools are dangerous only for certain fields; their result states the
+risk of that call.
+
+| Tool | Risk | Purpose |
+|---|---|---|
+| `gateway_list` | read | Gateways, connection state, firmware, read-only reasons |
+| `gateway_add` | write | Add a gateway at runtime (kept across restarts) |
+| `gateway_remove` | write | Remove a gateway added at runtime |
+| `node_get_info` | read | Owner, hardware, firmware, role, battery, channel utilization |
+| `node_list` | read | Nodes in the NodeDB with SNR, hops, last heard, position |
+| `telemetry_get` | read | Latest telemetry the gateway has received |
+| `telemetry_request` | write | Ask a node for fresh telemetry |
+| `traceroute` | write | Trace the route to a node |
+| `message_send` | write | Send a text message to a channel or a node, with ACK tracking |
+| `message_list` | read | Messages received and sent |
+| `channel_list` | read | Channels, with key type instead of key |
+| `channel_add` | write | Add a channel |
+| `channel_set` | dangerous | Change a channel |
+| `channel_delete` | dangerous | Delete a channel |
+| `channel_url_import` | dangerous | Apply a channel URL |
+| `channel_url_export` | read | Channel URL including keys; only when `safety.expose_channel_keys` is on |
+| `config_get` | read | Read config and module config sections |
+| `config_export` | read | Export the node configuration as YAML |
+| `config_set` | dangerous | Change config fields (LoRa, device, position, power, network, ...) |
+| `node_set_owner` | write | Set long and short name |
+| `position_set_fixed` | write | Set a fixed position |
+| `position_clear_fixed` | write | Clear the fixed position |
+| `node_set_favorite` | write | Mark or unmark a favorite node |
+| `node_set_ignored` | write | Ignore or unignore a node |
+| `device_reboot` | dangerous | Reboot the node |
+| `device_shutdown` | dangerous | Power off the node |
+| `device_factory_reset` | dangerous | Factory reset the node |
+| `device_nodedb_reset` | dangerous | Clear the node database |
+| `discovery_serial_ports` | read | List serial ports and mark likely Meshtastic devices |
+| `discovery_serial_probe` | write | Identify the node on a serial port |
+| `discovery_network_scan` | write | Scan a private IPv4 range for nodes on TCP 4403 |
+
+Discovery only reports what it finds; add a node with `gateway_add`. Probing a
+serial port can reset some ESP32 boards, and identifying a node over TCP
+disconnects its current TCP client, so both count as writes.
+
+## How confirmation works
+
+1. The agent calls a dangerous tool, for example `config_set` changing
+   `lora.region`.
+2. The service returns `confirmation_required` with the diff and a
+   confirmation code valid for 120 seconds.
+3. The agent shows the diff to you and, once you agree, calls the same tool
+   again with the same arguments and the code.
+
+The code is bound to the token, the tool, the gateway, the arguments and the
+previewed diff, and works once. Every write, including refused and failed
+ones, is recorded in the audit log with the token name as the operator.
+
+## Configuration
+
+[config/config.example.yaml](config/config.example.yaml) lists every option
+with its default. The main sections:
+
+| Section | Purpose |
+|---|---|
+| `server` | Listen address, port and endpoint path |
+| `auth.tokens` | Named tokens; each names the environment variable holding its value |
+| `gateways` | Nodes connected at startup (`tcp` with `host`/`port`, or `serial` with `device`), optionally `read_only` |
+| `safety` | Global `read_only`, `disabled_tools`, confirmation lifetime, mesh rate limit, `expose_channel_keys` |
+| `discovery` | Largest scan range (default /22), concurrency and timeout |
+| `storage` | Database path and message retention |
+| `logging` | Level and `text` or `json` output |
+
+Gateways listed in the file cannot be removed through MCP. Tools named in
+`disabled_tools`, and every non-read tool when `safety.read_only` is on, are not
+registered at all, so agents never see them.
+
+## Development
+
+Requires Python 3.13 and [uv](https://docs.astral.sh/uv/).
+
+```sh
+uv sync
+uv run ruff check
+uv run ruff format --check
+uv run pyright
+uv run pytest
+```
+
+Tests against a real node are skipped unless a TCP node is given:
+
+```sh
+MESH_NODE_MCP_TEST_TCP_HOST=192.168.1.10 uv run pytest tests/integration
+```
+
+Design documents (Traditional Chinese): [requirements](docs/requirements.md)
+and [architecture](docs/architecture.md).
+
+Do not copy code from the `meshtastic` package, the `meshtastic/protobufs`
+repository or other GPL projects into this repository; see the license section
+below. Use the installed package through imports instead.
+
+When runtime dependencies change, regenerate the third-party license list:
+
+```sh
+docker build --target third-party-licenses --output type=local,dest=. .
+```
+
+## License
+
+This project's own source code is licensed under the [MIT License](LICENSE).
+
+At runtime the service imports the [`meshtastic`](https://github.com/meshtastic/python)
+Python package, which is licensed under GPL-3.0-only. This includes the
+protobuf code generated from `meshtastic/protobufs` that ships inside the
+package.
+
+Together they form a combined work that is distributed under GPL-3.0-only.
+The container images published by this project are such combined works and
+carry the license label `MIT AND GPL-3.0-only`. Each image contains the GPL
+text, this project's license and the licenses of all bundled packages under
+`/licenses`. The `meshtastic` version is pinned in `uv.lock`, and
+[THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES) links to its source code.
+
+What this means in practice:
+
+- Running the service yourself, at home or inside an organization, creates no
+  additional obligations. You do not have to publish anything, including
+  changes you only use yourself.
+- If you distribute it, modified or not, including publishing your own
+  container image, you must comply with GPL-3.0: make the corresponding source
+  code available under GPL-3.0 and keep the license notices.
+- The files written for this project remain available under MIT on their own,
+  for example when you reuse parts of them in software that does not use
+  `meshtastic`.
+
+This is a summary, not legal advice; the license texts are authoritative.
+
+## Trademark
+
+Meshtastic® is a registered trademark of Meshtastic LLC. This project is not
+affiliated with or endorsed by Meshtastic LLC.

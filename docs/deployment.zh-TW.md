@@ -1,0 +1,149 @@
+# 部署指南
+
+[English](deployment.md)
+
+本文件補充 [README](../README.zh-TW.md) 快速上手沒有涵蓋的部分：連線方式的選擇、
+各平台的 USB 序列埠、對外開放服務，以及疑難排解。
+
+## TCP 或 USB 序列埠
+
+建議使用 TCP（Wi-Fi 或乙太網路，port 4403）。各平台做法相同，不需要裝置
+passthrough。
+
+節點同一時間只服務一個 TCP client；有新的 client 連入時，節點會關閉既有連線。
+因此以 Wi-Fi 連線的手機 App、使用 `--host` 的 `meshtastic` CLI，或另一份本服務，
+都會與本服務互相中斷。閘道節點的 TCP API 請只給本服務使用；手機仍可改用藍牙，
+USB 序列埠也不受影響。
+
+開啟 Wi-Fi 省電的節點，剛喚醒時偶爾會漏掉第一個請求。服務會自動重送一次，通常
+只會感覺回應稍慢。
+
+沒有 Wi-Fi 的節點（例如 nRF52 板子）適合使用 USB 序列埠。請使用穩定的
+`/dev/serial/by-id/...` 路徑，不要用 `/dev/ttyUSB0` 或 `/dev/ttyACM0`，後者的編號
+在重新插拔或重開機後可能改變。
+
+## 各平台
+
+### Linux
+
+Docker Engine 可同時使用 TCP 與 USB 序列埠。
+
+固定的 USB 裝置：取消 [compose/compose.yaml](../compose/compose.yaml) 中 `devices`
+的註解，並在 `config.yaml` 使用相同路徑：
+
+```yaml
+    devices:
+      - /dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0
+```
+
+容器內的執行帳號屬於 `dialout` 群組（GID 20）。若 host 上該裝置屬於其他群組，
+加入其數字 GID：
+
+```sh
+stat -c '%g' /dev/serial/by-id/usb-...   # 顯示群組 ID
+```
+
+```yaml
+    group_add:
+      - "986"
+```
+
+若要讓 `discovery_serial_ports` 看得到容器啟動後才插上的裝置，再加上覆寫檔；它會
+掛載 `/dev`，但只允許存取 USB 序列埠裝置：
+
+```sh
+docker compose -f compose/compose.yaml -f compose/compose.serial-detect.yaml --env-file .env up -d
+```
+
+### macOS
+
+Docker Desktop 無法把 USB 裝置傳進容器，請使用 TCP；或改用
+[OrbStack](https://docs.orbstack.dev/features/usb)，它可將 USB 序列埠轉接到其
+Linux 環境。使用 OrbStack 時先 attach 裝置（`orb usb list`、`orb usb attach <id>`），
+再比照 Linux 以 `devices` 傳入容器。
+
+較新的 macOS 上，即使 Mac 本身連得到區網節點，容器連線時仍可能出現 connection
+refused 或逾時。請到「系統設定 → 隱私權與安全性 → 區域網路」允許 Docker，然後
+重新啟動 Docker。
+
+### Windows
+
+Docker Desktop 請使用 TCP。USB 序列埠需以
+[usbipd-win](https://github.com/dorssel/usbipd-win) 將裝置 attach 到 WSL 2，並在該
+WSL 發行版內執行 Docker Engine，之後比照 Linux 設定。
+
+## 對外開放服務
+
+服務以一般 HTTP 在 8080 port 提供，每個請求都以 Bearer token 驗證。
+
+- 請放在可信任的網路。需要從外部存取時，使用 Tailscale 等 VPN 或處理 TLS 的反向
+  代理；不要從網際網路轉發 8080 port。
+- 只想監聽特定位址時修改 port 對應，例如反向代理在同一台主機時使用
+  `"127.0.0.1:8080:8080"`。
+- 每個 Agent 或使用者各給一組 token，稽核紀錄才分得出是誰操作：
+
+  ```yaml
+  auth:
+    tokens:
+      - name: desktop-agent
+        value_env: MESH_NODE_MCP_TOKEN
+      - name: automation
+        value_env: MESH_NODE_MCP_TOKEN_AUTOMATION
+  ```
+
+  每個環境變數都要加到 `.env` 與 compose 檔的 `environment`。要撤銷 token 時，
+  刪除該項目並重新啟動容器。
+
+## 限制 Agent 的權限
+
+| 設定 | 效果 |
+|---|---|
+| `safety.read_only: true` | 只註冊查詢類工具 |
+| `gateways[].read_only: true` | 拒絕對該閘道節點的寫入 |
+| `safety.disabled_tools` | 列出的工具不註冊 |
+| `safety.mesh_rate_limit` | 限制每個閘道節點的訊息、telemetry 請求與 traceroute 次數 |
+| `safety.expose_channel_keys` | 註冊會回傳 channel 金鑰的 `channel_url_export`；非必要請保持關閉 |
+| `safety.confirmation_ttl_seconds` | 高風險操作確認碼的有效秒數 |
+
+修改後請執行 `check-config`；`disabled_tools` 中不存在的工具名稱會回報為錯誤。
+
+## 資料與備份
+
+`mesh-node-mcp-data` volume 存放 SQLite 資料庫：收到與送出的訊息（保留
+`storage.message_retention_days` 天）、稽核紀錄，以及以 `gateway_add` 新增的閘道
+節點。請在服務停止時備份：
+
+```sh
+docker compose -f compose/compose.yaml stop
+docker run --rm -v mesh-node-mcp_mesh-node-mcp-data:/data -v "$PWD":/backup \
+  busybox tar czf /backup/mesh-node-mcp-data.tgz -C /data .
+docker compose -f compose/compose.yaml --env-file .env start
+```
+
+服務不會備份節點設定；進行較大的變更前，可先用 `config_export` 保留一份。
+
+## 健康檢查與日誌
+
+容器的 health check 只反映服務本身是否正常。閘道節點斷線不會讓容器變成
+unhealthy，因此節點離線不會導致容器反覆重啟；連線狀態請看 `gateway_list` 或日誌。
+搭配日誌收集工具時可設定 `logging.format: json`，排查問題時可設定
+`logging.level: DEBUG`。
+
+## 疑難排解
+
+| 狀況 | 可能原因 |
+|---|---|
+| 閘道節點一直是 `connecting` 或 `disconnected`，但 host 連得到節點 | macOS 區域網路權限（見上文），或容器網路與節點之間有防火牆 |
+| 閘道節點每隔幾秒或幾分鐘就重新連線 | 有其他 TCP client（手機 App、CLI、另一份服務）在使用同一顆節點 |
+| 開啟序列埠出現 `Permission denied` | 裝置群組不是 `dialout`；以 `group_add` 加入其 GID |
+| 探測時板子重新開機 | 部分 USB 橋接晶片在開啟序列埠時觸發 DTR/RTS；只探測確定要用的序列埠 |
+| `discovery_serial_ports` 沒有任何結果 | 裝置沒有傳進容器；使用 `devices` 或 serial-detect 覆寫檔（Linux） |
+| 寫入回傳 `read_only` | 韌體低於 2.7.15、無法判定韌體版本，或設定檔設為唯讀；`gateway_list` 會列出原因 |
+| `confirmation_mismatch` | 參數改變，或預覽後節點目前值已被改變；不帶確認碼重新呼叫以取得新的預覽 |
+
+## 映像檔內的授權檔案
+
+映像檔內含 `/licenses/LICENSE`（本專案的 MIT 授權）、`/licenses/GPL-3.0.txt`、
+`/licenses/THIRD_PARTY_LICENSES`，以及 `/licenses/packages` 下各套件的授權全文。
+`meshtastic` 版本鎖定於 `uv.lock`，`THIRD_PARTY_LICENSES` 附有對應版本的原始碼
+tag 連結。重新散布時的義務請見 README 的授權章節。

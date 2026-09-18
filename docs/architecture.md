@@ -77,7 +77,7 @@ MCP 2026-07-28 協定版本改為無狀態設計，對本專案有以下影響�
 - 前一條 TCP 連線剛關閉時立即建立的新連線，會在握手期間被韌體重置，導致等待設定逾時。實測間隔 1 秒以上即可正常連線。
 - 因此不另外以 socket 探測主機是否可達（探測連線本身會使緊接著的正式連線失敗），改以 `TCPInterface` 子類別覆寫 `myConnect`，在同一條連線上設定連線逾時（5 秒）。
 - 重連等待時間最短 2 秒。
-- 韌體同一時間只服務一個 TCP client：新的 client 連入時，既有的 TCP 連線會被關閉（ESP32、韌體 2.7.15 實測）。SDK 的 `TCPInterface` 在寫入失敗時會自行重連，且不發出 `meshtastic.connection.lost`，因此被踢掉的一方通常會悄悄搶回連線。手機 App 或其他程式若以 Wi-Fi 連同一顆閘道節點，會與本服務互相中斷；部署文件需說明閘道節點的 TCP API 應只給本服務使用。USB/Serial 與藍牙連線不受此限制。
+- 韌體同一時間只服務一個 TCP client：新的 client 連入時，既有的 TCP 連線會被關閉（ESP32、韌體 2.7.15 實測）。SDK 的 `TCPInterface` 在寫入失敗時會自行重連，且不發出 `meshtastic.connection.lost`，因此被踢掉的一方通常會悄悄搶回連線。手機 App 或其他程式若以 Wi-Fi 連同一顆閘道節點，會與本服務互相中斷；部署指南（`docs/deployment.md`）說明閘道節點的 TCP API 應只給本服務使用。USB/Serial 與藍牙連線不受此限制。
 
 ### 4-3 GatewayWorker
 
@@ -309,8 +309,17 @@ logging:
 | Volume | `/config`（唯讀，設定檔）、`/data`（資料庫） |
 | Port | 8080（可調整） |
 | healthcheck | 服務定期寫入容器內狀態檔，`HEALTHCHECK` 執行 `mesh-node-mcp healthcheck` 讀取。只反映服務本身是否正常；閘道節點離線不會使容器變成 unhealthy，以免節點離線時容器被反覆重啟 |
-| compose 範本 | `compose.yaml`（TCP 或指定序列埠裝置）；`compose.serial-detect.yaml`（掛載 `/dev` 並設定 `device_cgroup_rules`，僅 Linux） |
-| 授權檔案 | 映像檔內 `/licenses` 放置 GPL-3.0 全文與第三方授權清單；OCI label `org.opencontainers.image.licenses="MIT AND GPL-3.0-only"` |
+| compose 範本 | `compose.yaml`（TCP 或指定序列埠裝置）；`compose.serial-detect.yaml` 為疊加在 `compose.yaml` 上的覆寫檔（掛載 `/dev` 並以 `device_cgroup_rules` 只允許 ttyUSB、ttyACM，僅 Linux） |
+| 授權檔案 | 映像檔內 `/licenses` 放置本專案 MIT 授權、GPL-3.0 全文、第三方授權清單與各套件授權全文；OCI label `org.opencontainers.image.licenses="MIT AND GPL-3.0-only"` |
+| 發佈 | 推送 `v*.*.*` tag 時 GitHub Actions 檢查 tag 與 `pyproject.toml` 版本一致、跑測試，再建置 amd64、arm64 映像檔推送至 GHCR。`docker/metadata-action` 預設以 repository 的授權（MIT）產生 label，因此在 workflow 中覆寫為 `MIT AND GPL-3.0-only` |
+
+### 9-1 第三方授權清單（L-3～L-6）
+
+- `scripts/gen_third_party_licenses.py` 只用標準函式庫，在映像檔建置階段以 `/app/.venv` 的 Python 執行，因此清單內容就是映像檔實際安裝的執行期套件（Linux 平台的依賴，與開發機不同）。
+- 輸出不含時間與路徑，amd64 與 arm64 結果相同。Dockerfile 的 `third-party-licenses` stage 匯出清單，CI 比對 repository 中的 `THIRD_PARTY_LICENSES`，不一致即失敗。
+- 授權不在允許清單（MIT、BSD、Apache-2.0、MPL-2.0、PSF-2.0 等），或 GPL 出現在 `meshtastic` 以外的套件時，建置失敗。metadata 沒有 SPDX 識別碼的套件（`protobuf`、`pyserial`）在腳本中對照原始碼的授權檔指定。
+- 套件未附授權全文時（`pyserial`），全文取自對應版本的原始碼，存於 `licenses/fallback/<套件名稱>/`。
+- `meshtastic` 的原始碼位置標示為 GitHub 上與版本相同的 tag。
 
 ## 10. 專案結構
 
@@ -387,7 +396,10 @@ logging:
 ├── compose/
 │   ├── compose.yaml
 │   └── compose.serial-detect.yaml
-├── docs/
+├── docs/                        # 需求、架構、部署指南（中英文）
+├── licenses/
+│   ├── GPL-3.0.txt
+│   └── fallback/                # 套件未附的授權全文
 ├── scripts/gen_third_party_licenses.py
 ├── .github/workflows/
 ├── Dockerfile
@@ -416,6 +428,6 @@ logging:
 |---|---|
 | `meshtastic` SDK 2.7.11 與韌體 2.7.15 以上版本的相容性（以實機驗證） | 依賴版本鎖定 |
 | SDK 同一行程內建立多個 interface 時，除 `publishingThread` 外是否還有其他模組層級共用狀態造成干擾 | 4-3、4-4 |
-| 容器內無 udev 時，`pyserial` 能否取得 USB VID/PID | DSC-1 |
-| macOS Docker Desktop 容器連線區網節點被拒絕（host 可連線、容器可連路由器），疑似 macOS「區域網路」隱私權限 | 部署文件 |
+| 容器內無 udev 時，`pyserial` 能否取得 USB VID/PID；`compose.serial-detect.yaml` 在 Linux 上的熱插拔行為 | DSC-1 |
+| OrbStack 轉接的 USB 序列埠在容器內的裝置路徑 | 部署文件 |
 | meshtasticd 模擬器映像檔能否用於 CI | 整合測試 |

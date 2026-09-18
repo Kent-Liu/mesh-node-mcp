@@ -1,8 +1,11 @@
 # Basic deployment for nodes reachable over TCP, or a fixed USB serial device on Linux.
+# Run from the repository root:
 #
 #   cp config/config.example.yaml config/config.yaml   # then edit it
 #   echo "MESH_NODE_MCP_TOKEN=$(openssl rand -hex 32)" > .env
 #   docker compose -f compose/compose.yaml --env-file .env up -d
+
+name: mesh-node-mcp
 
 services:
   mesh-node-mcp:

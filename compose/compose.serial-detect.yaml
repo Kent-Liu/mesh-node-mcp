@@ -1,0 +1,19 @@
+# Linux only. Lets the service see USB serial nodes plugged in after the
+# container started, for discovery_serial_ports and gateway_add. Use it on top
+# of compose.yaml:
+#
+#   docker compose -f compose/compose.yaml -f compose/compose.serial-detect.yaml --env-file .env up -d
+#
+# The whole host /dev is mounted so that new device nodes and their
+# /dev/serial/by-id links appear inside the container. Access is still limited
+# by the cgroup rules below to USB serial devices only.
+
+services:
+  mesh-node-mcp:
+    volumes:
+      - /dev:/dev
+    device_cgroup_rules:
+      # ttyUSB*: USB-UART bridges such as CP210x, CH340 and FTDI
+      - "c 188:* rmw"
+      # ttyACM*: native USB CDC such as ESP32-S3 and nRF52 boards
+      - "c 166:* rmw"

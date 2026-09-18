@@ -13,6 +13,20 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project
 COPY src ./src
 RUN uv sync --frozen --no-dev --no-editable
+COPY LICENSE ./
+COPY licenses ./licenses
+COPY scripts/gen_third_party_licenses.py ./scripts/
+RUN /app/.venv/bin/python scripts/gen_third_party_licenses.py \
+        --output /licenses/THIRD_PARTY_LICENSES \
+        --license-dir /licenses/packages \
+        --fallback-texts licenses/fallback \
+ && cp LICENSE /licenses/LICENSE \
+ && cp licenses/GPL-3.0.txt /licenses/GPL-3.0.txt
+
+# Exports the generated list for the repository copy:
+#   docker build --target third-party-licenses --output type=local,dest=. .
+FROM scratch AS third-party-licenses
+COPY --from=build /licenses/THIRD_PARTY_LICENSES /
 
 FROM python:3.13-slim
 ARG VERSION=0.0.0
@@ -28,6 +42,7 @@ RUN groupadd --system --gid 10001 meshnode \
  && chown meshnode:meshnode /data
 
 COPY --from=build /app/.venv /app/.venv
+COPY --from=build /licenses /licenses
 ENV PATH=/app/.venv/bin:$PATH \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \

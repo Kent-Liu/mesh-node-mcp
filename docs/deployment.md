@@ -1,0 +1,162 @@
+# Deployment
+
+[繁體中文](deployment.zh-TW.md)
+
+This guide covers what the [README](../README.md) quick start leaves out:
+choosing a connection, USB serial on each platform, exposing the service, and
+troubleshooting.
+
+## Choosing TCP or USB serial
+
+TCP (port 4403 over Wi-Fi or Ethernet) is the recommended connection. It works
+the same on every platform and needs no device passthrough.
+
+A node serves only one TCP client at a time. When another client connects, the
+node closes the existing connection. The phone app connected over Wi-Fi, the
+`meshtastic` CLI with `--host`, or a second copy of this service will therefore
+keep knocking each other off. Give the gateway node's TCP API to this service
+alone; phones can still use Bluetooth, and USB serial is not affected.
+
+Nodes with Wi-Fi power saving enabled sometimes drop the first request after
+waking up. The service resends such requests once, so this normally shows up
+only as a slower reply.
+
+USB serial suits nodes without Wi-Fi (for example nRF52 boards). Use the
+stable `/dev/serial/by-id/...` path instead of `/dev/ttyUSB0` or
+`/dev/ttyACM0`, whose numbers can change after a replug or reboot.
+
+## Platforms
+
+### Linux
+
+Docker Engine works for both TCP and USB serial.
+
+For a fixed USB device, uncomment `devices` in
+[compose/compose.yaml](../compose/compose.yaml) and use the same path in
+`config.yaml`:
+
+```yaml
+    devices:
+      - /dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0
+```
+
+The container user belongs to the `dialout` group (GID 20). If the device on
+the host belongs to another group, add its numeric GID:
+
+```sh
+stat -c '%g' /dev/serial/by-id/usb-...   # prints the group ID
+```
+
+```yaml
+    group_add:
+      - "986"
+```
+
+To let `discovery_serial_ports` see devices plugged in after the container
+started, add the override file, which mounts `/dev` and allows USB serial
+devices only:
+
+```sh
+docker compose -f compose/compose.yaml -f compose/compose.serial-detect.yaml --env-file .env up -d
+```
+
+### macOS
+
+Docker Desktop cannot pass USB devices into containers, so use TCP, or use
+[OrbStack](https://docs.orbstack.dev/features/usb), which forwards USB serial
+adapters into its Linux environment. With OrbStack, attach the device
+(`orb usb list`, `orb usb attach <id>`) and pass it in with `devices` as on
+Linux.
+
+On recent macOS versions, a container may get "connection refused" or time out
+when connecting to a node on the local network even though the Mac itself
+reaches it. Allow Docker in System Settings → Privacy & Security → Local
+Network, then restart Docker.
+
+### Windows
+
+Use TCP with Docker Desktop. For USB serial, attach the device to WSL 2 with
+[usbipd-win](https://github.com/dorssel/usbipd-win) and run Docker Engine
+inside that WSL distribution, then follow the Linux instructions.
+
+## Exposing the service
+
+The service speaks plain HTTP on port 8080 and authenticates every request with
+a bearer token.
+
+- Keep it on a trusted network. For access from elsewhere, use a VPN such as
+  Tailscale or a reverse proxy that terminates TLS; do not forward port 8080
+  from the internet.
+- To listen on one host address only, change the port mapping, for example
+  `"127.0.0.1:8080:8080"` when a reverse proxy runs on the same host.
+- Give each agent or person its own token so the audit log shows who did what:
+
+  ```yaml
+  auth:
+    tokens:
+      - name: desktop-agent
+        value_env: MESH_NODE_MCP_TOKEN
+      - name: automation
+        value_env: MESH_NODE_MCP_TOKEN_AUTOMATION
+  ```
+
+  Add each variable to `.env` and to `environment` in the compose file. To
+  revoke a token, remove it and restart the container.
+
+## Limiting what agents can do
+
+| Setting | Effect |
+|---|---|
+| `safety.read_only: true` | Only read tools are registered |
+| `gateways[].read_only: true` | Writes to that gateway are refused |
+| `safety.disabled_tools` | Listed tools are not registered |
+| `safety.mesh_rate_limit` | Limits messages, telemetry requests and traceroutes per gateway |
+| `safety.expose_channel_keys` | Registers `channel_url_export`, which returns channel keys; leave it off unless you need it |
+| `safety.confirmation_ttl_seconds` | Lifetime of confirmation codes for dangerous operations |
+
+Run `check-config` after editing; unknown tool names in `disabled_tools` are
+reported as errors.
+
+## Data and backups
+
+The `mesh-node-mcp-data` volume holds the SQLite database: received and sent
+messages (kept for `storage.message_retention_days`), the audit log, and
+gateways added with `gateway_add`. Back it up with the service stopped:
+
+```sh
+docker compose -f compose/compose.yaml stop
+docker run --rm -v mesh-node-mcp_mesh-node-mcp-data:/data -v "$PWD":/backup \
+  busybox tar czf /backup/mesh-node-mcp-data.tgz -C /data .
+docker compose -f compose/compose.yaml --env-file .env start
+```
+
+The service does not back up node configuration. Use `config_export` to keep a
+copy before larger changes.
+
+## Health and logs
+
+The container health check reports whether the service itself is running. A
+disconnected gateway does not make the container unhealthy, so a node being
+offline does not cause restarts; use `gateway_list` or the logs to see
+connection state. Set `logging.format: json` for log collectors and
+`logging.level: DEBUG` when investigating a problem.
+
+## Troubleshooting
+
+| Symptom | Likely cause |
+|---|---|
+| Gateway stays `connecting` or `disconnected`, but the node answers from the host | macOS Local Network permission (see above), or a firewall between the container network and the node |
+| Gateway reconnects every few seconds or minutes | Another TCP client (phone app, CLI, second service) is using the same node |
+| `Permission denied` opening a serial device | Device group differs from `dialout`; add its GID with `group_add` |
+| Board restarts when probed | Opening the port toggled DTR/RTS on some USB bridges; probe only the port you mean |
+| `discovery_serial_ports` shows nothing | The device is not passed into the container; use `devices` or the serial-detect override (Linux) |
+| Writes return `read_only` | Firmware older than 2.7.15, unknown firmware, or read-only set in the configuration; `gateway_list` shows the reason |
+| `confirmation_mismatch` | Arguments changed or the node's current value changed since the preview; call again without a code for a new preview |
+
+## Licenses in the image
+
+The image contains `/licenses/LICENSE` (MIT, this project),
+`/licenses/GPL-3.0.txt`, `/licenses/THIRD_PARTY_LICENSES` and each package's
+license texts under `/licenses/packages`. The `meshtastic` version is pinned in
+`uv.lock`; `THIRD_PARTY_LICENSES` links to the matching source tag. See the
+license section of the README for what this means for redistribution.
