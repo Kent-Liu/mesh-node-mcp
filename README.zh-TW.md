@@ -107,6 +107,10 @@ TLS 的反向代理連線，不要把 8080 port 直接開放到網際網路。
 | `node_set_ignored` | write | 忽略或取消忽略節點 |
 | `security_regenerate_keys` | dangerous | 要求節點重新產生金鑰對 |
 | `security_set_keys` | dangerous | 設定已知的金鑰對，例如韌體更新重置金鑰後還原 |
+| `config_backup` | read | 將節點完整設定、金鑰與 channel 備份到服務中 |
+| `config_backup_list` | read | 列出已保存的備份 |
+| `config_backup_delete` | write | 刪除備份 |
+| `config_restore` | dangerous | 將備份寫回同一顆節點，只寫入不同的部分 |
 | `device_reboot` | dangerous | 重新開機 |
 | `device_shutdown` | dangerous | 關機 |
 | `device_factory_reset` | dangerous | 恢復原廠設定 |

@@ -18,6 +18,7 @@ from meshtastic.protobuf import (
     config_pb2,
     localonly_pb2,
     mesh_pb2,
+    module_config_pb2,
     portnums_pb2,
 )
 from pubsub import pub
@@ -31,6 +32,7 @@ from mesh_node_mcp.safety.confirmation import ConfirmationStore
 from mesh_node_mcp.safety.rate_limit import MeshRateLimiter
 from mesh_node_mcp.services.admin import TOPIC_ADMIN, AdminSender
 from mesh_node_mcp.services.audit import AuditLog
+from mesh_node_mcp.services.backups import BackupService
 from mesh_node_mcp.services.channel_admin import ChannelAdminService
 from mesh_node_mcp.services.channels import ChannelService
 from mesh_node_mcp.services.device_actions import DeviceActionService
@@ -171,15 +173,84 @@ class FakeFirmware:
 
     def __init__(self, iface: FakeInterface) -> None:
         self._iface = iface
+        local = iface.localNode
         self.config = localonly_pb2.LocalConfig()
-        self.config.CopyFrom(iface.localNode.localConfig)
+        self.config.CopyFrom(local.localConfig)
+        self.module_config = localonly_pb2.LocalModuleConfig()
+        self.module_config.CopyFrom(local.moduleConfig)
+        self.channels = [_copy_channel(c) for c in local.channels]
+        user = (iface.getMyNodeInfo() or {}).get("user") or {}
+        self.owner = mesh_pb2.User(
+            id=user.get("id", ""),
+            long_name=user.get("longName", ""),
+            short_name=user.get("shortName", ""),
+            is_licensed=bool(user.get("isLicensed", False)),
+        )
+        self.canned_messages: str | None = "On my way|Arrived"
+        self.ringtone: str | None = "24:d=32,o=5,b=565:f6"
+        self.fixed_position: mesh_pb2.Position | None = None
+        # Module config types this firmware knows; newer ones get an empty answer.
+        self.module_types = set(admin_pb2.AdminMessage.ModuleConfigType.values())
 
     def handle(self, message: admin_pb2.AdminMessage) -> admin_pb2.AdminMessage | None:
         variant = message.WhichOneof("payload_variant")
+        response = admin_pb2.AdminMessage()
         if variant == "set_config":
             self._set_config(message.set_config)
+        elif variant == "set_module_config":
+            section = message.set_module_config.WhichOneof("payload_variant")
+            if section is not None:
+                getattr(self.module_config, section).CopyFrom(
+                    getattr(message.set_module_config, section)
+                )
+        elif variant == "set_channel":
+            self.channels[message.set_channel.index] = _copy_channel(message.set_channel)
+        elif variant == "set_owner":
+            self.owner.long_name = message.set_owner.long_name
+            self.owner.short_name = message.set_owner.short_name
+            self.owner.is_licensed = message.set_owner.is_licensed
+            if message.set_owner.HasField("is_unmessagable"):
+                self.owner.is_unmessagable = message.set_owner.is_unmessagable
+        elif variant == "set_canned_message_module_messages":
+            self.canned_messages = message.set_canned_message_module_messages
+        elif variant == "set_ringtone_message":
+            self.ringtone = message.set_ringtone_message
+        elif variant == "set_fixed_position":
+            self.fixed_position = message.set_fixed_position
+            self.config.position.fixed_position = True
+        elif variant == "remove_fixed_position":
+            self.fixed_position = None
+            self.config.position.fixed_position = False
         elif variant == "get_config_request":
-            return self._get_config(message.get_config_request)
+            name = admin_pb2.AdminMessage.ConfigType.Name(message.get_config_request)
+            section = name.removesuffix("_CONFIG").lower()
+            getattr(response.get_config_response, section).CopyFrom(getattr(self.config, section))
+            return response
+        elif variant == "get_module_config_request":
+            module_type = message.get_module_config_request
+            response.get_module_config_response.SetInParent()
+            if module_type in self.module_types:
+                section = _MODULE_SECTIONS[module_type]
+                getattr(response.get_module_config_response, section).CopyFrom(
+                    getattr(self.module_config, section)
+                )
+            return response
+        elif variant == "get_channel_request":
+            response.get_channel_response.CopyFrom(self.channels[message.get_channel_request - 1])
+            return response
+        elif variant == "get_owner_request":
+            response.get_owner_response.CopyFrom(self.owner)
+            return response
+        elif variant == "get_canned_message_module_messages_request":
+            if self.canned_messages is None:
+                return None
+            response.get_canned_message_module_messages_response = self.canned_messages
+            return response
+        elif variant == "get_ringtone_request":
+            if self.ringtone is None:
+                return None
+            response.get_ringtone_response = self.ringtone
+            return response
         return None
 
     def _set_config(self, config: config_pb2.Config) -> None:
@@ -192,22 +263,26 @@ class FakeFirmware:
 
     def _apply_key_rules(self) -> None:
         security = self.config.security
-        user = (self._iface.getMyNodeInfo() or {}).get("user") or {}
         unset = config_pb2.Config.LoRaConfig.RegionCode.UNSET
-        if user.get("isLicensed") or self.config.lora.region == unset:
+        if self.owner.is_licensed or self.config.lora.region == unset:
             return
         if len(security.private_key) != 32:
             security.private_key = self.GENERATED_PRIVATE_KEY
         security.public_key = derive_public_key(security.private_key)
 
-    def _get_config(
-        self, config_type: admin_pb2.AdminMessage.ConfigType.ValueType
-    ) -> admin_pb2.AdminMessage:
-        section = admin_pb2.AdminMessage.ConfigType.Name(config_type).removesuffix("_CONFIG")
-        response = admin_pb2.AdminMessage()
-        name = section.lower()
-        getattr(response.get_config_response, name).CopyFrom(getattr(self.config, name))
-        return response
+
+_MODULE_SECTIONS = {
+    number: field.name
+    for number, field in enumerate(
+        module_config_pb2.ModuleConfig.DESCRIPTOR.oneofs_by_name["payload_variant"].fields
+    )
+}
+
+
+def _copy_channel(channel: channel_pb2.Channel) -> channel_pb2.Channel:
+    copy = channel_pb2.Channel()
+    copy.CopyFrom(channel)
+    return copy
 
 
 class FakeLocalNode:
@@ -472,6 +547,14 @@ def make_fixture(
         node_config=NodeConfigService(caller),
         settings=NodeSettingsService(caller, source, fixture.runner, fixture.admin),
         keys=SecurityKeyService(caller, fixture.runner, fixture.admin),
+        backups=BackupService(
+            caller,
+            source,
+            fixture.runner,
+            fixture.admin,
+            fixture.database,
+            AuditLog(fixture.database),
+        ),
         device=DeviceActionService(caller, source, fixture.runner, fixture.admin),
         messages=fixture.service,
         diagnostics=fixture.diagnostics,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from mesh_node_mcp.config import ConfigError, SafetyConfig
 from mesh_node_mcp.mcp.tools import (
+    backups,
     channels,
     config,
     device,
@@ -25,6 +26,7 @@ ALL_SPECS: tuple[ToolSpec, ...] = (
     *diagnostics.SPECS,
     *settings.SPECS,
     *security.SPECS,
+    *backups.SPECS,
     *device.SPECS,
     *discovery.SPECS,
 )

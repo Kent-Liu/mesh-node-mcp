@@ -18,6 +18,7 @@ from mesh_node_mcp.safety.confirmation import ConfirmationStore
 from mesh_node_mcp.safety.rate_limit import MeshRateLimiter
 from mesh_node_mcp.services.admin import AdminSender
 from mesh_node_mcp.services.audit import AuditLog
+from mesh_node_mcp.services.backups import BackupService
 from mesh_node_mcp.services.channel_admin import ChannelAdminService
 from mesh_node_mcp.services.channels import ChannelService
 from mesh_node_mcp.services.device_actions import DeviceActionService
@@ -78,6 +79,7 @@ async def serve(config: AppConfig) -> None:
         node_config=NodeConfigService(manager),
         settings=NodeSettingsService(manager, manager, runner, admin),
         keys=SecurityKeyService(manager, runner, admin),
+        backups=BackupService(manager, manager, runner, admin, database, audit),
         device=DeviceActionService(manager, manager, runner, admin),
         messages=MessageService(manager, manager, database, responses, limiter, audit),
         diagnostics=DiagnosticsService(manager, manager, responses, limiter, audit),

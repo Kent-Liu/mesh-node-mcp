@@ -33,7 +33,7 @@ Export a gateway node's owner, channels (without keys), radio config and module
 config as a YAML document, for review or record keeping.
 
 Secrets and channel keys are not included ('{REDACTED}'), so the export cannot
-restore a node on its own.
+restore a node on its own; use config_backup for a backup that can be restored.
 
 Risk: read-only. Uses state already held by the service; nothing is sent on the mesh.
 """

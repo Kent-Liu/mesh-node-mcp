@@ -5,6 +5,7 @@ from mcp.server import MCPServer
 from mesh_node_mcp import SERVER_NAME, __version__
 from mesh_node_mcp.config import SafetyConfig
 from mesh_node_mcp.mcp.tools import (
+    backups,
     channels,
     config,
     device,
@@ -51,6 +52,7 @@ def create_mcp_server(services: Services, safety: SafetyConfig | None = None) ->
     diagnostics.register(tools, services.diagnostics)
     settings.register(tools, services.settings)
     security.register(tools, services.keys)
+    backups.register(tools, services.backups)
     device.register(tools, services.device)
     discovery.register(tools, services.discovery)
     return server

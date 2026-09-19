@@ -120,8 +120,12 @@ reported as errors.
 ## Data and backups
 
 The `mesh-node-mcp-data` volume holds the SQLite database: received and sent
-messages (kept for `storage.message_retention_days`), the audit log, and
-gateways added with `gateway_add`. Back it up with the service stopped:
+messages (kept for `storage.message_retention_days`), the audit log, gateways
+added with `gateway_add`, and node backups taken with `config_backup`. Node
+backups contain the nodes' secrets (private key, Wi-Fi password, channel and
+MQTT keys), so treat the volume and any copy of it as sensitive, and remove
+backups you no longer need with `config_backup_delete`. Back the volume up with
+the service stopped:
 
 ```sh
 docker compose -f compose/compose.yaml stop
@@ -130,8 +134,10 @@ docker run --rm -v mesh-node-mcp_mesh-node-mcp-data:/data -v "$PWD":/backup \
 docker compose -f compose/compose.yaml --env-file .env start
 ```
 
-The service does not back up node configuration. Use `config_export` to keep a
-copy before larger changes.
+Take a node backup with `config_backup` before firmware updates and larger
+changes. After a firmware update resets settings or the key pair,
+`config_restore` shows what differs and writes it back; `parts` can limit it,
+for example to `config.security` for the key pair only.
 
 ## Health and logs
 

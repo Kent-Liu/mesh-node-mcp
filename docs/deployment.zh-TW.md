@@ -110,8 +110,10 @@ WSL 發行版內執行 Docker Engine，之後比照 Linux 設定。
 ## 資料與備份
 
 `mesh-node-mcp-data` volume 存放 SQLite 資料庫：收到與送出的訊息（保留
-`storage.message_retention_days` 天）、稽核紀錄，以及以 `gateway_add` 新增的閘道
-節點。請在服務停止時備份：
+`storage.message_retention_days` 天）、稽核紀錄、以 `gateway_add` 新增的閘道節點，
+以及以 `config_backup` 建立的節點備份。節點備份含有節點的秘密（私鑰、Wi-Fi 密碼、
+channel 與 MQTT 金鑰），這個 volume 及其任何複本都要當成機密資料保管，不再需要的
+備份請以 `config_backup_delete` 刪除。請在服務停止時備份 volume：
 
 ```sh
 docker compose -f compose/compose.yaml stop
@@ -120,7 +122,9 @@ docker run --rm -v mesh-node-mcp_mesh-node-mcp-data:/data -v "$PWD":/backup \
 docker compose -f compose/compose.yaml --env-file .env start
 ```
 
-服務不會備份節點設定；進行較大的變更前，可先用 `config_export` 保留一份。
+更新韌體或進行較大的變更前，先用 `config_backup` 備份節點。韌體更新重置設定或金鑰
+後，`config_restore` 會列出差異並寫回；可用 `parts` 限定範圍，例如只還原金鑰對時指定
+`config.security`。
 
 ## 健康檢查與日誌
 

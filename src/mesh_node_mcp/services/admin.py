@@ -121,15 +121,24 @@ class AdminSender:
         return AdminReport(sent=len(batch), acknowledged=acknowledged)
 
     async def query(
-        self, gateway: str, request: admin_pb2.AdminMessage, *, answer: str
+        self,
+        gateway: str,
+        request: admin_pb2.AdminMessage,
+        *,
+        answer: str,
+        attempts: int = SEND_ATTEMPTS,
+        timeout_seconds: float | None = None,
     ) -> admin_pb2.AdminMessage:
         """Ask the gateway's own node for state and return its answer.
 
         The node answers a get request with an admin message whose oneof field
         `answer` is set, for example get_config_response. Reads are safe to
-        repeat, so an unanswered request is sent once more.
+        repeat, so an unanswered request is sent again up to `attempts` times.
+        Requests served by optional firmware modules get no answer at all when
+        the module is not built in, so callers pass a single short attempt.
         """
-        for attempt in range(1, SEND_ATTEMPTS + 1):
+        wait = ACK_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
+        for attempt in range(1, attempts + 1):
             packet_id, own_num = await call_gateway(
                 self._caller,
                 gateway,
@@ -141,7 +150,7 @@ class AdminSender:
                 packet_id,
                 topic=TOPIC_ADMIN,
                 source_num=own_num,
-                timeout_seconds=ACK_TIMEOUT_SECONDS,
+                timeout_seconds=wait,
             )
             if outcome.error_reason is not None:
                 raise _rejected(outcome.error_reason, earlier_accepted=False)
@@ -154,7 +163,7 @@ class AdminSender:
                 gateway,
                 packet_id,
                 attempt,
-                SEND_ATTEMPTS,
+                attempts,
             )
         raise ToolFailure(
             "gateway_timeout",

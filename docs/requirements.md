@@ -144,7 +144,8 @@ Meshtastic `AdminMessage` 僅提供修改 NodeDB 的指令（set/remove favorite
 | S-1 | 每個工具標註風險等級：讀取、一般寫入、高風險。 | v1 |
 | S-2 | 高風險操作採兩段式確認：首次呼叫僅回傳預覽與一次性確認碼，帶確認碼再次呼叫才實際執行。適用範圍包含 reboot、shutdown、factory reset、NodeDB reset、變更 LoRa region／preset／頻率、變更 channel PSK、變更 Admin Key、變更節點金鑰對。 | v1 |
 | S-3 | 寫入前回傳「目前值 → 新值」差異。 | v1 |
-| S-4 | 寫入前自動備份節點設定快照，並提供還原工具。 | 後續 |
+| S-4 | 提供節點設定備份與還原工具，快照保存在服務的資料庫，範圍比照官方 CLI 的設定匯出（含金鑰、channel、module config）；還原只寫入與目前不同的部分。 | v1 |
+| S-9 | 寫入前自動備份節點設定快照。 | 後續 |
 | S-5 | 稽核紀錄：時間、操作者（token 識別）、目標節點、變更內容、結果。 | v1 |
 | S-6 | 可於設定檔中對全域或個別閘道節點啟用唯讀模式，並可停用指定工具。 | v1 |
 | S-7 | 對送往 mesh 的操作進行速率限制，避免占用過多 LoRa airtime。 | v1 |

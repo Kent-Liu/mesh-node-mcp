@@ -188,15 +188,6 @@ MCP 2026-07-28 協定版本改為無狀態設計，對本專案有以下影響�
 
 連線類欄位設錯時節點會脫離本服務，通常需要現場處理，因此依閘道節點的連線方式列為高風險。
 
-### 5-7 金鑰對（F-36）
-
-`config_set` 不接受 `security.private_key`、`security.public_key`，金鑰只能透過 `security_regenerate_keys`、`security_set_keys` 變更，兩者皆為 `dangerous`。專用工具負責檢查金鑰、不在結果中回傳私鑰，並在預覽中說明對其他節點的影響（加密 DM 要等對方收到新的 node info 才恢復；把舊公鑰列為 admin key 的節點不再接受此節點的遠端管理）。
-
-- 韌體行為（`AdminModule::handleSetConfig`，2.7.15）：收到 security 區段時，私鑰為 32 位元組則以 Curve25519 由私鑰重算公鑰並覆寫送來的公鑰；私鑰為空則產生新的金鑰對。licensed（ham）模式或 region 未設定時兩者都不執行，金鑰照送來的值保存。
-- 重新產生：送出私鑰與公鑰皆為空的 security 區段。licensed 模式或 region 未設定時拒絕，避免把金鑰清空。
-- 設定金鑰：只需私鑰，以 X25519 推算公鑰（已以 RFC 7748 測試向量及實機驗證與韌體一致）；另給公鑰時僅作比對，不一致即拒絕。私鑰與推算出的公鑰一起送出，licensed 模式下也能正確保存。稽核紀錄遮蔽私鑰。
-- security 變更不會使節點重新開機，SDK 保存的設定不會自動更新，因此寫入後以 `get_config_request` 向節點查詢 security 區段（`AdminSender.query`），更新 SDK 的副本並回傳節點實際的公鑰。查詢未獲回應時結果註明，不視為失敗。
-
 ### 5-5 其他元件
 
 | 元件 | 職責 |
@@ -215,6 +206,25 @@ MCP 2026-07-28 協定版本改為無狀態設計，對本專案有以下影響�
 - config 區段寫入時送出整個區段：以目前值為底合併指定欄位，未指定的欄位維持原值。
 - 設定 owner 時一併送出目前的 `is_licensed`，因為韌體每次都會以訊息中的值覆寫。
 
+### 5-7 金鑰對（F-36）
+
+`config_set` 不接受 `security.private_key`、`security.public_key`，金鑰只能透過 `security_regenerate_keys`、`security_set_keys` 變更，兩者皆為 `dangerous`。專用工具負責檢查金鑰、不在結果中回傳私鑰，並在預覽中說明對其他節點的影響（加密 DM 要等對方收到新的 node info 才恢復；把舊公鑰列為 admin key 的節點不再接受此節點的遠端管理）。
+
+- 韌體行為（`AdminModule::handleSetConfig`，2.7.15）：收到 security 區段時，私鑰為 32 位元組則以 Curve25519 由私鑰重算公鑰並覆寫送來的公鑰；私鑰為空則產生新的金鑰對。licensed（ham）模式或 region 未設定時兩者都不執行，金鑰照送來的值保存。
+- 重新產生：送出私鑰與公鑰皆為空的 security 區段。licensed 模式或 region 未設定時拒絕，避免把金鑰清空。
+- 設定金鑰：只需私鑰，以 X25519 推算公鑰（已以 RFC 7748 測試向量及實機驗證與韌體一致）；另給公鑰時僅作比對，不一致即拒絕。私鑰與推算出的公鑰一起送出，licensed 模式下也能正確保存。稽核紀錄遮蔽私鑰。
+- security 變更不會使節點重新開機，SDK 保存的設定不會自動更新，因此寫入後以 `get_config_request` 向節點查詢 security 區段（`AdminSender.query`），更新 SDK 的副本並回傳節點實際的公鑰。查詢未獲回應時結果註明，不視為失敗。
+
+### 5-8 設定備份與還原（S-4）
+
+備份範圍比照官方 CLI 的設定匯出（`DeviceProfile`：長名與短名、channel、config、module config、固定座標、鈴聲、罐頭訊息），另外保存 `is_unmessagable`、`is_licensed` 與全部 8 個 channel 位置的原樣。
+
+- 擷取：以 admin get 請求（`get_owner_request`、`get_config_request`、`get_module_config_request`、`get_channel_request`、罐頭訊息與鈴聲）直接向節點讀取，不使用 SDK 的副本，因為其他 client 在服務連線後所做的變更不會反映在副本中。韌體沒有讀取固定座標的請求，固定座標與 CLI 一樣取自節點自身的 NodeDB 項目。實測韌體 2.7.26 讀取 27 個項目約 1.5 秒。
+- 韌體的 get 回應包含 Wi-Fi 密碼、私鑰等秘密，因此快照是完整的。較舊韌體不認得的 module 回傳空的區段，罐頭訊息與鈴聲由選用模組回應，未編入時完全不回應（只等一次、4 秒），這些都列在 `missing`。
+- 快照以 protobuf 編碼存在 `config_backups` 資料表，屬於節點（node num）而非閘道節點 id。結果只列出存了哪些秘密欄位，不回傳內容；建立與刪除都寫入稽核紀錄。
+- 還原（`config_restore`，`dangerous`）：只接受同一顆節點的備份，避免把另一顆節點的身分與金鑰複製過來。先向節點讀取目前值，與備份逐項比較，只寫入不同的部分；秘密欄位在預覽中遮蔽，channel 金鑰只顯示種類。順序比照 CLI（owner、channel、罐頭訊息、鈴聲、固定座標、config、module config），多個指令包在同一個編輯交易中，節點只存檔、重開機一次。目前韌體沒有的區段不寫入，列在結果的 `not_restored`。
+- 確認碼綁定預覽的變更內容，節點在預覽與確認之間被改變時需重新預覽。
+
 ## 6. 資料儲存
 
 SQLite 資料庫位於 `/data/mesh-node-mcp.db`（WAL 模式）。服務共用單一連線，以鎖序列化存取，並在 worker 執行緒中執行，避免阻塞事件迴圈。啟動時依序套用尚未執行的遷移；若資料庫版本比目前程式新，拒絕啟動，不做修改。
@@ -225,6 +235,7 @@ SQLite 資料庫位於 `/data/mesh-node-mcp.db`（WAL 模式）。服務共用�
 | `messages` | 收到與送出的文字訊息，依保留天數定期清除（每 6 小時） |
 | `audit_log` | 稽核紀錄 |
 | `gateways` | 透過 MCP 動態新增的閘道節點（C-3），欄位與設定檔的閘道節點項目相同 |
+| `config_backups` | 節點設定快照（S-4），含私鑰、Wi-Fi 密碼、channel 與 MQTT 金鑰 |
 | `favorite_snapshots` | 遠端節點最愛清單影子資料（F-35） |
 
 ### 6-1 訊息
@@ -372,6 +383,7 @@ logging:
 │   │   ├── node_config.py       # 讀取與匯出設定
 │   │   ├── node_settings.py     # owner、config 區段、固定座標、最愛與忽略
 │   │   ├── security_keys.py     # 重新產生與設定金鑰對
+│   │   ├── backups.py           # 設定快照與還原
 │   │   ├── channels.py          # 讀取 channel
 │   │   ├── channel_admin.py     # 新增、修改、刪除 channel 與 channel URL
 │   │   └── device_actions.py    # reboot、shutdown、factory reset、NodeDB reset
@@ -398,6 +410,7 @@ logging:
 │           ├── config.py
 │           ├── settings.py
 │           ├── security.py
+│           ├── backups.py
 │           ├── channels.py
 │           └── device.py
 ├── tests/

@@ -209,3 +209,80 @@ def list_gateways(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             entry["device"] = row["device"]
         result.append(entry)
     return result
+
+
+@dataclass(frozen=True, slots=True)
+class BackupRecord:
+    created_at: int
+    gateway_id: str
+    node_num: int
+    node_id: str
+    long_name: str | None
+    firmware: str | None
+    note: str | None
+    principal: str | None
+    data: str
+    id: int | None = None
+
+
+def insert_backup(conn: sqlite3.Connection, record: BackupRecord) -> int:
+    cursor = conn.execute(
+        """
+        INSERT INTO config_backups (
+            created_at, gateway_id, node_num, node_id, long_name, firmware, note, principal, data
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            record.created_at,
+            record.gateway_id,
+            record.node_num,
+            record.node_id,
+            record.long_name,
+            record.firmware,
+            record.note,
+            record.principal,
+            record.data,
+        ),
+    )
+    return int(cursor.lastrowid or 0)
+
+
+def get_backup(conn: sqlite3.Connection, backup_id: int) -> BackupRecord | None:
+    row = conn.execute("SELECT * FROM config_backups WHERE id = ?", (backup_id,)).fetchone()
+    return _backup_from_row(row) if row is not None else None
+
+
+def list_backups(
+    conn: sqlite3.Connection, *, node_num: int | None = None, limit: int = 50
+) -> list[BackupRecord]:
+    """Newest first. The data column is left empty; use get_backup for the contents."""
+    sql = (
+        "SELECT id, created_at, gateway_id, node_num, node_id, long_name, firmware, note, "
+        "principal, '' AS data FROM config_backups"
+    )
+    params: list[Any] = []
+    if node_num is not None:
+        sql += " WHERE node_num = ?"
+        params.append(node_num)
+    sql += " ORDER BY created_at DESC, id DESC LIMIT ?"
+    params.append(limit)
+    return [_backup_from_row(row) for row in conn.execute(sql, params).fetchall()]
+
+
+def delete_backup(conn: sqlite3.Connection, backup_id: int) -> bool:
+    return conn.execute("DELETE FROM config_backups WHERE id = ?", (backup_id,)).rowcount > 0
+
+
+def _backup_from_row(row: sqlite3.Row) -> BackupRecord:
+    return BackupRecord(
+        id=row["id"],
+        created_at=row["created_at"],
+        gateway_id=row["gateway_id"],
+        node_num=row["node_num"],
+        node_id=row["node_id"],
+        long_name=row["long_name"],
+        firmware=row["firmware"],
+        note=row["note"],
+        principal=row["principal"],
+        data=row["data"],
+    )

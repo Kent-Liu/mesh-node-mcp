@@ -117,6 +117,10 @@ risk of that call.
 | `node_set_ignored` | write | Ignore or unignore a node |
 | `security_regenerate_keys` | dangerous | Have the node generate a new key pair |
 | `security_set_keys` | dangerous | Put a known key pair back, for example after a firmware update reset it |
+| `config_backup` | read | Back up a node's full configuration, keys and channels into the service |
+| `config_backup_list` | read | List stored backups |
+| `config_backup_delete` | write | Delete a stored backup |
+| `config_restore` | dangerous | Write a backup back to the same node, only what differs |
 | `device_reboot` | dangerous | Reboot the node |
 | `device_shutdown` | dangerous | Power off the node |
 | `device_factory_reset` | dangerous | Factory reset the node |

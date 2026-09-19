@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from mesh_node_mcp.services.backups import BackupService
 from mesh_node_mcp.services.channel_admin import ChannelAdminService
 from mesh_node_mcp.services.channels import ChannelService
 from mesh_node_mcp.services.device_actions import DeviceActionService
@@ -26,6 +27,7 @@ class Services:
     node_config: NodeConfigService
     settings: NodeSettingsService
     keys: SecurityKeyService
+    backups: BackupService
     device: DeviceActionService
     messages: MessageService
     diagnostics: DiagnosticsService

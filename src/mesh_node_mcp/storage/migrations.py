@@ -59,4 +59,23 @@ CREATE TABLE gateways (
 );
 """
 
-MIGRATIONS: tuple[str, ...] = (_V1, _V2)
+_V3 = """
+-- Node configuration snapshots. `data` holds the protobuf-encoded parts and
+-- therefore secrets: the private key, Wi-Fi password, channel keys, MQTT password.
+CREATE TABLE config_backups (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at  INTEGER NOT NULL,
+    gateway_id  TEXT    NOT NULL,
+    node_num    INTEGER NOT NULL,
+    node_id     TEXT    NOT NULL,
+    long_name   TEXT,
+    firmware    TEXT,
+    note        TEXT,
+    principal   TEXT,
+    data        TEXT    NOT NULL
+);
+
+CREATE INDEX config_backups_by_node ON config_backups (node_num, created_at);
+"""
+
+MIGRATIONS: tuple[str, ...] = (_V1, _V2, _V3)
