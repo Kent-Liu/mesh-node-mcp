@@ -115,6 +115,8 @@ risk of that call.
 | `position_clear_fixed` | write | Clear the fixed position |
 | `node_set_favorite` | write | Mark or unmark a favorite node |
 | `node_set_ignored` | write | Ignore or unignore a node |
+| `security_regenerate_keys` | dangerous | Have the node generate a new key pair |
+| `security_set_keys` | dangerous | Put a known key pair back, for example after a firmware update reset it |
 | `device_reboot` | dangerous | Reboot the node |
 | `device_shutdown` | dangerous | Power off the node |
 | `device_factory_reset` | dangerous | Factory reset the node |

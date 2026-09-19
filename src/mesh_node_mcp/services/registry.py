@@ -13,6 +13,7 @@ from mesh_node_mcp.services.messages import MessageService
 from mesh_node_mcp.services.node_config import NodeConfigService
 from mesh_node_mcp.services.node_settings import NodeSettingsService
 from mesh_node_mcp.services.nodes import NodeService
+from mesh_node_mcp.services.security_keys import SecurityKeyService
 
 
 @dataclass(frozen=True)
@@ -24,6 +25,7 @@ class Services:
     channel_admin: ChannelAdminService
     node_config: NodeConfigService
     settings: NodeSettingsService
+    keys: SecurityKeyService
     device: DeviceActionService
     messages: MessageService
     diagnostics: DiagnosticsService

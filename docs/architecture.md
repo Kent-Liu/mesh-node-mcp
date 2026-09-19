@@ -186,7 +186,16 @@ MCP 2026-07-28 協定版本改為無狀態設計，對本專案有以下影響�
 | Channel | 既有 channel 的名稱或金鑰變更（節點以名稱與金鑰的雜湊辨識 channel）、刪除 channel、以 replace 模式匯入 channel URL 或匯入時變更 radio 設定 |
 | 裝置動作 | reboot、shutdown、factory reset、NodeDB reset，一律需確認 |
 
-`security.private_key`、`security.public_key` 由節點自行產生，不開放修改。連線類欄位設錯時節點會脫離本服務，通常需要現場處理，因此依閘道節點的連線方式列為高風險。
+連線類欄位設錯時節點會脫離本服務，通常需要現場處理，因此依閘道節點的連線方式列為高風險。
+
+### 5-7 金鑰對（F-36）
+
+`config_set` 不接受 `security.private_key`、`security.public_key`，金鑰只能透過 `security_regenerate_keys`、`security_set_keys` 變更，兩者皆為 `dangerous`。專用工具負責檢查金鑰、不在結果中回傳私鑰，並在預覽中說明對其他節點的影響（加密 DM 要等對方收到新的 node info 才恢復；把舊公鑰列為 admin key 的節點不再接受此節點的遠端管理）。
+
+- 韌體行為（`AdminModule::handleSetConfig`，2.7.15）：收到 security 區段時，私鑰為 32 位元組則以 Curve25519 由私鑰重算公鑰並覆寫送來的公鑰；私鑰為空則產生新的金鑰對。licensed（ham）模式或 region 未設定時兩者都不執行，金鑰照送來的值保存。
+- 重新產生：送出私鑰與公鑰皆為空的 security 區段。licensed 模式或 region 未設定時拒絕，避免把金鑰清空。
+- 設定金鑰：只需私鑰，以 X25519 推算公鑰（已以 RFC 7748 測試向量及實機驗證與韌體一致）；另給公鑰時僅作比對，不一致即拒絕。私鑰與推算出的公鑰一起送出，licensed 模式下也能正確保存。稽核紀錄遮蔽私鑰。
+- security 變更不會使節點重新開機，SDK 保存的設定不會自動更新，因此寫入後以 `get_config_request` 向節點查詢 security 區段（`AdminSender.query`），更新 SDK 的副本並回傳節點實際的公鑰。查詢未獲回應時結果註明，不視為失敗。
 
 ### 5-5 其他元件
 
@@ -362,6 +371,7 @@ logging:
 │   │   ├── messages.py
 │   │   ├── node_config.py       # 讀取與匯出設定
 │   │   ├── node_settings.py     # owner、config 區段、固定座標、最愛與忽略
+│   │   ├── security_keys.py     # 重新產生與設定金鑰對
 │   │   ├── channels.py          # 讀取 channel
 │   │   ├── channel_admin.py     # 新增、修改、刪除 channel 與 channel URL
 │   │   └── device_actions.py    # reboot、shutdown、factory reset、NodeDB reset
@@ -387,6 +397,7 @@ logging:
 │           ├── messages.py
 │           ├── config.py
 │           ├── settings.py
+│           ├── security.py
 │           ├── channels.py
 │           └── device.py
 ├── tests/

@@ -107,6 +107,7 @@
 | F-23 | 管理閘道節點的最愛與忽略清單。 | v1 |
 | F-24 | 設定常用 module config（telemetry、store & forward 等）。 | 後續 |
 | F-25 | reboot、shutdown、factory reset、NodeDB reset（高風險操作，見第 6 節）。 | v1 |
+| F-36 | 管理閘道節點的金鑰對：要求節點重新產生，或以私鑰設定（還原備份或手動填入；公鑰由私鑰推算，另給公鑰時僅作比對）。韌體更新常會重置金鑰，需能還原原本的金鑰，其他節點才認得此節點。 | v1 |
 
 ### 5-4 遠端管理
 
@@ -141,7 +142,7 @@ Meshtastic `AdminMessage` 僅提供修改 NodeDB 的指令（set/remove favorite
 | # | 需求 | 優先 |
 |---|---|---|
 | S-1 | 每個工具標註風險等級：讀取、一般寫入、高風險。 | v1 |
-| S-2 | 高風險操作採兩段式確認：首次呼叫僅回傳預覽與一次性確認碼，帶確認碼再次呼叫才實際執行。適用範圍包含 reboot、shutdown、factory reset、NodeDB reset、變更 LoRa region／preset／頻率、變更 channel PSK、變更 Admin Key。 | v1 |
+| S-2 | 高風險操作採兩段式確認：首次呼叫僅回傳預覽與一次性確認碼，帶確認碼再次呼叫才實際執行。適用範圍包含 reboot、shutdown、factory reset、NodeDB reset、變更 LoRa region／preset／頻率、變更 channel PSK、變更 Admin Key、變更節點金鑰對。 | v1 |
 | S-3 | 寫入前回傳「目前值 → 新值」差異。 | v1 |
 | S-4 | 寫入前自動備份節點設定快照，並提供還原工具。 | 後續 |
 | S-5 | 稽核紀錄：時間、操作者（token 識別）、目標節點、變更內容、結果。 | v1 |

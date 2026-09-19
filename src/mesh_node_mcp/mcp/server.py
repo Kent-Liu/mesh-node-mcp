@@ -13,6 +13,7 @@ from mesh_node_mcp.mcp.tools import (
     gateways,
     messages,
     nodes,
+    security,
     settings,
     validate_disabled_tools,
 )
@@ -49,6 +50,7 @@ def create_mcp_server(services: Services, safety: SafetyConfig | None = None) ->
     messages.register(tools, services.messages)
     diagnostics.register(tools, services.diagnostics)
     settings.register(tools, services.settings)
+    security.register(tools, services.keys)
     device.register(tools, services.device)
     discovery.register(tools, services.discovery)
     return server

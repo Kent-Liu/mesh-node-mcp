@@ -11,6 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from google.protobuf import json_format
 from meshtastic.protobuf import (
     admin_pb2,
     channel_pb2,
@@ -28,7 +29,7 @@ from mesh_node_mcp.gateway.manager import GatewayManager, GatewayNotFoundError
 from mesh_node_mcp.gateway.models import ConnectionState, GatewayStatus
 from mesh_node_mcp.safety.confirmation import ConfirmationStore
 from mesh_node_mcp.safety.rate_limit import MeshRateLimiter
-from mesh_node_mcp.services.admin import AdminSender
+from mesh_node_mcp.services.admin import TOPIC_ADMIN, AdminSender
 from mesh_node_mcp.services.audit import AuditLog
 from mesh_node_mcp.services.channel_admin import ChannelAdminService
 from mesh_node_mcp.services.channels import ChannelService
@@ -44,6 +45,7 @@ from mesh_node_mcp.services.nodes import NodeService
 from mesh_node_mcp.services.operations import OperationRunner
 from mesh_node_mcp.services.registry import Services
 from mesh_node_mcp.services.responses import TOPIC_ROUTING, ResponseTracker
+from mesh_node_mcp.services.security_keys import SecurityKeyService, derive_public_key
 from mesh_node_mcp.storage.database import IN_MEMORY, Database
 
 GATEWAY_NUM = 0xA1B2C3D4
@@ -157,6 +159,57 @@ def build_nodes(gateway_num: int) -> dict[str, dict[str, Any]]:
     }
 
 
+class FakeFirmware:
+    """Node-side state and admin handling, following AdminModule in firmware 2.7.15.
+
+    The SDK's copy (FakeInterface.localNode) and this state are separate, as on
+    a real link: writes change the node, and the SDK copy only follows when the
+    service updates it or reconnects.
+    """
+
+    GENERATED_PRIVATE_KEY = bytes(range(200, 232))
+
+    def __init__(self, iface: FakeInterface) -> None:
+        self._iface = iface
+        self.config = localonly_pb2.LocalConfig()
+        self.config.CopyFrom(iface.localNode.localConfig)
+
+    def handle(self, message: admin_pb2.AdminMessage) -> admin_pb2.AdminMessage | None:
+        variant = message.WhichOneof("payload_variant")
+        if variant == "set_config":
+            self._set_config(message.set_config)
+        elif variant == "get_config_request":
+            return self._get_config(message.get_config_request)
+        return None
+
+    def _set_config(self, config: config_pb2.Config) -> None:
+        section = config.WhichOneof("payload_variant")
+        if section is None:
+            return
+        getattr(self.config, section).CopyFrom(getattr(config, section))
+        if section == "security":
+            self._apply_key_rules()
+
+    def _apply_key_rules(self) -> None:
+        security = self.config.security
+        user = (self._iface.getMyNodeInfo() or {}).get("user") or {}
+        unset = config_pb2.Config.LoRaConfig.RegionCode.UNSET
+        if user.get("isLicensed") or self.config.lora.region == unset:
+            return
+        if len(security.private_key) != 32:
+            security.private_key = self.GENERATED_PRIVATE_KEY
+        security.public_key = derive_public_key(security.private_key)
+
+    def _get_config(
+        self, config_type: admin_pb2.AdminMessage.ConfigType.ValueType
+    ) -> admin_pb2.AdminMessage:
+        section = admin_pb2.AdminMessage.ConfigType.Name(config_type).removesuffix("_CONFIG")
+        response = admin_pb2.AdminMessage()
+        name = section.lower()
+        getattr(response.get_config_response, name).CopyFrom(getattr(self.config, name))
+        return response
+
+
 class FakeLocalNode:
     def __init__(self) -> None:
         self.localConfig = build_local_config()
@@ -181,6 +234,7 @@ class FakeInterface:
         self.sent: list[dict[str, Any]] = []
         self.next_packet_id = 0x1000
         self.on_send: Callable[[int, dict[str, Any]], None] | None = None
+        self.firmware = FakeFirmware(self)
 
     def sendText(
         self, text: str, *, destinationId: int | str, wantAck: bool, channelIndex: int
@@ -369,6 +423,19 @@ def answer_admin(
             "decoded": {"requestId": packet_id, "routing": {"errorReason": error or "NONE"}},
         }
         tracker.on_event(MeshEvent(gateway_id, TOPIC_ROUTING, {"packet": packet}))
+        if error is not None:
+            return
+        response = iface.firmware.handle(call["data"])
+        if response is not None:
+            # Shaped like the SDK's decoded admin packet, bytes as base64.
+            answer = {
+                "from": iface.myInfo.my_node_num,
+                "decoded": {
+                    "requestId": packet_id,
+                    "admin": {**json_format.MessageToDict(response), "raw": response},
+                },
+            }
+            tracker.on_event(MeshEvent(gateway_id, TOPIC_ADMIN, {"packet": answer}))
 
     iface.on_send = on_send
 
@@ -404,6 +471,7 @@ def make_fixture(
         ),
         node_config=NodeConfigService(caller),
         settings=NodeSettingsService(caller, source, fixture.runner, fixture.admin),
+        keys=SecurityKeyService(caller, fixture.runner, fixture.admin),
         device=DeviceActionService(caller, source, fixture.runner, fixture.admin),
         messages=fixture.service,
         diagnostics=fixture.diagnostics,

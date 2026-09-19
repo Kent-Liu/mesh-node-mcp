@@ -22,12 +22,15 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from google.protobuf import json_format
 from meshtastic.protobuf import admin_pb2, portnums_pb2
 
 from mesh_node_mcp.errors import ToolFailure
 from mesh_node_mcp.gateway.connection import MeshInterfaceLike
 from mesh_node_mcp.services.access import GatewayCaller, call_gateway
 from mesh_node_mcp.services.responses import TOPIC_ROUTING, ResponseTracker
+
+TOPIC_ADMIN = "meshtastic.receive.admin"
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +119,55 @@ class AdminSender:
                 # reads the new state from the node anyway.
                 logger.info("gateway %s: state refresh skipped, link is down", gateway)
         return AdminReport(sent=len(batch), acknowledged=acknowledged)
+
+    async def query(
+        self, gateway: str, request: admin_pb2.AdminMessage, *, answer: str
+    ) -> admin_pb2.AdminMessage:
+        """Ask the gateway's own node for state and return its answer.
+
+        The node answers a get request with an admin message whose oneof field
+        `answer` is set, for example get_config_response. Reads are safe to
+        repeat, so an unanswered request is sent once more.
+        """
+        for attempt in range(1, SEND_ATTEMPTS + 1):
+            packet_id, own_num = await call_gateway(
+                self._caller,
+                gateway,
+                lambda i: send_admin(i, request),
+                timeout_seconds=SEND_TIMEOUT_SECONDS,
+            )
+            outcome = await self._responses.wait_for_response(
+                gateway,
+                packet_id,
+                topic=TOPIC_ADMIN,
+                source_num=own_num,
+                timeout_seconds=ACK_TIMEOUT_SECONDS,
+            )
+            if outcome.error_reason is not None:
+                raise _rejected(outcome.error_reason, earlier_accepted=False)
+            if outcome.reply is not None:
+                response = parse_admin(outcome.reply.decoded.get("admin") or {})
+                if response.WhichOneof("payload_variant") == answer:
+                    return response
+            logger.warning(
+                "gateway %s: admin request %#x not answered (attempt %d of %d)",
+                gateway,
+                packet_id,
+                attempt,
+                SEND_ATTEMPTS,
+            )
+        raise ToolFailure(
+            "gateway_timeout",
+            f"the node of gateway '{gateway}' did not answer the {answer} request",
+            hint="Retry in a few seconds; the node may be restarting.",
+        )
+
+
+def parse_admin(data: dict[str, Any]) -> admin_pb2.AdminMessage:
+    """Rebuild an admin message from the dict form the SDK publishes."""
+    message = admin_pb2.AdminMessage()
+    json_format.ParseDict(data, message, ignore_unknown_fields=True)
+    return message
 
 
 def _rejected(reason: str, *, earlier_accepted: bool) -> ToolFailure:

@@ -105,6 +105,8 @@ TLS 的反向代理連線，不要把 8080 port 直接開放到網際網路。
 | `position_clear_fixed` | write | 清除固定座標 |
 | `node_set_favorite` | write | 加入或移除最愛節點 |
 | `node_set_ignored` | write | 忽略或取消忽略節點 |
+| `security_regenerate_keys` | dangerous | 要求節點重新產生金鑰對 |
+| `security_set_keys` | dangerous | 設定已知的金鑰對，例如韌體更新重置金鑰後還原 |
 | `device_reboot` | dangerous | 重新開機 |
 | `device_shutdown` | dangerous | 關機 |
 | `device_factory_reset` | dangerous | 恢復原廠設定 |

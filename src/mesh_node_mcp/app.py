@@ -32,6 +32,7 @@ from mesh_node_mcp.services.nodes import NodeService
 from mesh_node_mcp.services.operations import OperationRunner
 from mesh_node_mcp.services.registry import Services
 from mesh_node_mcp.services.responses import ResponseTracker
+from mesh_node_mcp.services.security_keys import SecurityKeyService
 from mesh_node_mcp.storage.database import Database
 from mesh_node_mcp.storage.repositories import delete_messages_before
 
@@ -76,6 +77,7 @@ async def serve(config: AppConfig) -> None:
         channel_admin=ChannelAdminService(manager, runner, admin, audit),
         node_config=NodeConfigService(manager),
         settings=NodeSettingsService(manager, manager, runner, admin),
+        keys=SecurityKeyService(manager, runner, admin),
         device=DeviceActionService(manager, manager, runner, admin),
         messages=MessageService(manager, manager, database, responses, limiter, audit),
         diagnostics=DiagnosticsService(manager, manager, responses, limiter, audit),

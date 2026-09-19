@@ -432,6 +432,7 @@ name = "mesh-node-mcp"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "cryptography" },
     { name = "mcp" },
     { name = "meshtastic" },
     { name = "pydantic" },
@@ -452,6 +453,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "cryptography", specifier = ">=44" },
     { name = "mcp", specifier = ">=2.2,<3" },
     { name = "meshtastic", specifier = ">=2.7.11,<2.8" },
     { name = "pydantic", specifier = ">=2.12,<3" },

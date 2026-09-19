@@ -47,7 +47,8 @@ security.
 `values` uses Meshtastic protobuf field names and enum names exactly as
 config_get returns them, for example section "lora" with
 {{"hop_limit": 4}} or section "device" with {{"role": "CLIENT_MUTE"}}. Only the
-given fields change. The node's key pair cannot be changed.
+given fields change. Change the key pair with security_set_keys or
+security_regenerate_keys instead.
 
 The result lists each changed field with its current and new value. Most
 changes apply at once. Changes that can disconnect the node from the mesh or

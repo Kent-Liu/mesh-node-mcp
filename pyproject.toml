@@ -11,6 +11,7 @@ classifiers = [
     "Operating System :: POSIX :: Linux",
 ]
 dependencies = [
+    "cryptography>=44",
     "mcp>=2.2,<3",
     "meshtastic>=2.7.11,<2.8",
     "pydantic>=2.12,<3",
