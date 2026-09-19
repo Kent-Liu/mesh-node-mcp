@@ -221,3 +221,25 @@ def test_traceroute_without_return_path() -> None:
 def test_build_path_tolerates_missing_snr() -> None:
     hops = build_path(1, [2, 3], 4, [8], {})
     assert [h.snr_db for h in hops] == [None, 2.0, None, None]
+
+
+def _tool_schemas() -> dict[str, Any]:
+    from mcp import Client
+
+    from mesh_node_mcp.mcp.server import create_mcp_server
+    from tests.fakes import make_services
+
+    async def scenario() -> dict[str, Any]:
+        async with Client(create_mcp_server(make_services())) as client:
+            tools = (await client.list_tools()).tools
+            return {tool.name: tool for tool in tools}
+
+    return anyio.run(scenario)
+
+
+@pytest.mark.parametrize("name", ["telemetry_request", "traceroute"])
+def test_request_tools_wait_about_35_seconds_by_default(name: str) -> None:
+    # A reply that has not arrived after about 30 seconds practically never does.
+    tool = _tool_schemas()[name]
+    assert tool.input_schema["properties"]["timeout_seconds"]["default"] == 35
+    assert "within 30 seconds" in " ".join((tool.description or "").split())

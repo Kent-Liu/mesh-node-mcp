@@ -14,6 +14,7 @@ from mesh_node_mcp.mcp.tools.common import (
 )
 from mesh_node_mcp.safety.risk import Risk
 from mesh_node_mcp.services.diagnostics import (
+    DEFAULT_REPLY_TIMEOUT_SECONDS,
     DiagnosticsService,
     TelemetryRequestResult,
     TracerouteResult,
@@ -27,13 +28,23 @@ transmitting. Nodes only answer for data they collect (for example environment
 metrics need a sensor); otherwise the result is `failed` with NO_RESPONSE or
 `no_response`.
 
+On SHORT_* and MEDIUM_* modem presets an answer normally arrives within 30
+seconds, and one that has not arrived by then rarely comes at all, so the
+default wait is 35 seconds. Raise timeout_seconds for LONG_* presets, where each
+hop takes much longer on air.
+
 Risk: write. Transmits on the mesh and uses shared airtime; rate limited per
 gateway, refused on read-only gateways, and recorded in the audit log.
 """
 
 TRACEROUTE_DESCRIPTION = """\
 Trace the route from a gateway to a remote node and back, with the SNR of each
-link. Multi-hop routes can take a minute or more to answer.
+link.
+
+On SHORT_* and MEDIUM_* modem presets an answer normally arrives within 30
+seconds, and one that has not arrived by then rarely comes at all, so the
+default wait is 35 seconds. Raise timeout_seconds for LONG_* presets or long
+multi-hop routes, where each hop takes much longer on air.
 
 Relays that cannot decrypt the request are shown as `unknown`. Firmware limits
 how often traceroutes may be sent, so avoid repeating it in quick succession.
@@ -76,7 +87,7 @@ def register(tools: ToolRegistrar, service: DiagnosticsService) -> None:
         ] = "device",
         timeout_seconds: Annotated[
             int, Field(ge=10, le=180, description="How long to wait for the answer")
-        ] = 60,
+        ] = DEFAULT_REPLY_TIMEOUT_SECONDS,
     ) -> TelemetryRequestResult:
         with reported_failures():
             return await service.request_telemetry(
@@ -94,7 +105,7 @@ def register(tools: ToolRegistrar, service: DiagnosticsService) -> None:
         ctx: Context,
         timeout_seconds: Annotated[
             int, Field(ge=15, le=300, description="How long to wait for the answer")
-        ] = 120,
+        ] = DEFAULT_REPLY_TIMEOUT_SECONDS,
     ) -> TracerouteResult:
         with reported_failures():
             return await service.traceroute(

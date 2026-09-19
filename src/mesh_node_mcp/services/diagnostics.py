@@ -31,6 +31,9 @@ from mesh_node_mcp.services.responses import BROADCAST_NUM, ResponseTracker
 TOPIC_TELEMETRY = "meshtastic.receive.telemetry"
 TOPIC_TRACEROUTE = "meshtastic.receive.traceroute"
 SEND_TIMEOUT_SECONDS = 15.0
+# Field experience on SHORT_* and MEDIUM_* presets: a telemetry or traceroute
+# answer that has not arrived within about 30 seconds almost never arrives.
+DEFAULT_REPLY_TIMEOUT_SECONDS = 35
 # Firmware reports SNR in traceroutes as dB * 4; this value marks an unknown hop.
 UNKNOWN_SNR = -128
 
@@ -123,7 +126,7 @@ class DiagnosticsService:
         node: str,
         *,
         telemetry_type: TelemetryType = "device",
-        timeout_seconds: float = 60.0,
+        timeout_seconds: float = DEFAULT_REPLY_TIMEOUT_SECONDS,
         principal: str | None = None,
     ) -> TelemetryRequestResult:
         parameters = {"node": node, "telemetry_type": telemetry_type}
@@ -173,7 +176,7 @@ class DiagnosticsService:
         gateway: str,
         node: str,
         *,
-        timeout_seconds: float = 120.0,
+        timeout_seconds: float = DEFAULT_REPLY_TIMEOUT_SECONDS,
         principal: str | None = None,
     ) -> TracerouteResult:
         parameters = {"node": node}

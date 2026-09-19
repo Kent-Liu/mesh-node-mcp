@@ -232,6 +232,7 @@ SQLite 資料庫位於 `/data/mesh-node-mcp.db`（WAL 模式）。服務共用�
 - `telemetry_request` 與 `traceroute` 不使用 SDK 的 `sendTelemetry`、`sendTraceRoute`（兩者會阻塞等待並將結果印到標準輸出），改以 `sendData` 送出 `wantResponse` 請求，由 `ResponseTracker` 依 `requestId` 等待回應。
 - `ResponseTracker` 同時處理 ACK 與模組回應：routing 錯誤視為失敗；回應須來自目標節點且事件主題相符。SDK 於解碼結果中附加的 protobuf 物件（`raw`）在保存前移除。
 - 請求使用目標節點在 NodeDB 中被聽到的 channel；traceroute 的 hop limit 取閘道節點 LoRa 設定。
+- 等待回應預設 35 秒，Agent 可用 `timeout_seconds` 拉長。實測在 SHORT_*、MEDIUM_* 預設下回應通常 30 秒內到達，超過 30 秒仍未到達的幾乎不會再到；LONG_* 預設每一跳的空中時間長得多，工具說明提示 Agent 視情況拉長。
 - traceroute 的 SNR 由韌體以 dB×4 回報，-128 表示未知；無法辨識的轉發節點（`0xFFFFFFFF`）顯示為 `unknown`。
 - 訊息、telemetry 請求與 traceroute 共用同一個速率限制器，同一閘道節點的發送額度合併計算。
 
