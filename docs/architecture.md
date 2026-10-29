@@ -100,14 +100,30 @@ MCP 2026-07-28 協定版本改為無狀態設計，對本專案有以下影響�
 - 執行期間可新增、移除動態節點（C-3）：新增時立即啟動 supervisor；移除時先取消 supervisor，等它結束後才關閉 interface 並停止 worker。設定檔中沒有任何閘道節點時，GatewayManager 仍持續執行，以接手之後新增的節點。
 - 移除時若 worker 正在建立 interface，無法中斷該阻塞呼叫；interface 建立完成後會檢查節點是否已被移除，已移除則立即關閉，避免殘留連線。
 - 同一 TCP 位址（主機名稱不分大小寫加 port）或同一序列埠不可被兩個閘道節點使用；設定檔驗證與動態新增皆檢查。
-- 斷線時以指數退避重連（2、4、8 秒，上限 60 秒，加入隨機抖動），並記錄連線狀態：`connecting`、`connected`、`disconnected`、`stopped`。
+- 斷線時以指數退避重連（2、4、8 秒，上限 60 秒，加入隨機抖動），並記錄連線狀態：`connecting`、`connected`、`disconnected`、`stopped`。是否重連依該閘道節點的重連策略（4-6）。
 - 收到 `connection.lost` 時捨棄舊 interface 並建立新的 interface。關閉 interface 前先自 EventBridge 取消註冊，使 `close()` 發出的事件被忽略。
 - interface 建立後立即註冊至 EventBridge 並確認仍為連線狀態，避免遺漏設定期間發生的斷線。
 - 唯讀與連線狀態分開表示。`read_only_reasons` 可能包含：`global`（全域設定）、`gateway_config`（閘道節點設定）、`firmware_unsupported`（低於 2.7.15，C-8）、`firmware_unknown`（無法判定版本）。
 - 連線完成後讀取節點編號（node num）：若與其他已連線閘道節點重複（例如同一顆節點同時以 Serial 與 TCP 加入），拒絕後加入者。
 - 同一序列埠路徑不可被兩個閘道節點使用；探索工具（DSC-2）也不可對使用中的序列埠握手。
 
-### 4-6 節點探索
+### 4-6 重連策略與手動停止（C-9～C-11）
+
+節點的 TCP API 同時只服務一個 client（4-2），因此需要一種方式讓服務放開某個節點的連線，而不必停掉整個服務。設計比照 Docker：策略宣告於設定檔，期望狀態由工具變更。
+
+| 策略 | 服務啟動時 | 非預期斷線後 | 手動停止後 |
+|---|---|---|---|
+| `unless-stopped`（預設） | 連線 | 指數退避重連 | 維持停止，服務重啟後仍停止 |
+| `no` | 連線一次 | 維持停止 | 維持停止 |
+
+- 不提供 `always` 與 `on-failure`。`always` 與 `unless-stopped` 的差別只在於啟動時覆蓋手動停止，對持有節點唯一 TCP 連線的服務而言過於危險；mesh 節點本來就經常斷線，以失敗次數決定是否重連會誤判。
+- 策略為宣告式，工具只變更期望狀態（`gateway_stop`、`gateway_start`）。兩者不接觸節點，但會使服務停止接收，因此列為 `write` 風險並寫入稽核紀錄。因為不變更任何設定，設定檔宣告的閘道節點也適用（`gateway_remove` 則不適用，見 C-2）。
+- 手動停止保存於 `gateway_stops` 資料表。設定檔的閘道節點在 `gateways` 表沒有資料列，因此狀態另立一表，以閘道節點 id 為主鍵。策略 `no` 造成的停止不寫入資料表，因為下次服務啟動應當再連線一次。
+- 停止時 supervisor 不結束，只停在等待啟動的狀態；退避等待期間收到停止要求會立即生效。連線狀態沿用 `stopped`，另以 `stopped_reason` 區分 `manual` 與 `policy`，使 Agent 能分辨「服務被要求停止」與「斷線後策略不重連」。
+- `gateway_list` 回報 `stopped_since`，讓訊息與樣本資料的空白期間可與節點安靜區分。
+- 工具呼叫落在停止中的閘道節點時，`gateway_not_connected` 的建議改為呼叫 `gateway_start`；否則 Agent 會依「服務會自動重連」的提示無限等待。
+
+### 4-7 節點探索
 
 探索只回報結果，不自動加入閘道節點（DSC-5）；結果附上可直接用於 `gateway_add` 的參數。已被閘道節點使用的序列埠或 TCP 位址一律不連線，TCP 閘道節點的主機名稱先解析成 IPv4 位址再比對。
 
@@ -129,7 +145,7 @@ MCP 2026-07-28 協定版本改為無狀態設計，對本專案有以下影響�
 - 列出序列埠只讀取作業系統提供的資訊，不開啟序列埠；依 USB VID/PID 標示常見於 Meshtastic 板子的介面（`discovery/usb_ids.py`），並對應 `/dev/serial/by-id` 穩定路徑。USB-UART 晶片是通用零件，標示只代表值得探測。
 - 探測時放開 DTR、RTS 並清除 HUPCL 後才開啟，以降低 ESP32 板子被重置的機率；部分 USB 橋接晶片仍可能觸發重置，因此只探測 Agent 明確指定的序列埠，列為 `write` 風險並寫入稽核紀錄。
 
-### 4-7 多閘道節點的資源考量
+### 4-8 多閘道節點的資源考量
 
 - 每個閘道節點包含一條 worker 執行緒與一條 SDK 讀取執行緒，並在記憶體中保存該節點的 NodeDB。
 - 規劃規模為單一容器數個至數十個閘道節點。
@@ -235,7 +251,10 @@ SQLite 資料庫位於 `/data/mesh-node-mcp.db`（WAL 模式）。服務共用�
 | `messages` | 收到與送出的文字訊息，依保留天數定期清除（每 6 小時） |
 | `audit_log` | 稽核紀錄 |
 | `gateways` | 透過 MCP 動態新增的閘道節點（C-3），欄位與設定檔的閘道節點項目相同 |
+| `gateway_stops` | 手動停止的閘道節點（C-10），有資料列即表示停止 |
 | `config_backups` | 節點設定快照（S-4），含私鑰、Wi-Fi 密碼、channel 與 MQTT 金鑰 |
+| `watch_list` | 各閘道節點的關注名單（W-1） |
+| `node_samples` | 關注節點的封包樣本（W-2），依保留天數定期清除 |
 | `favorite_snapshots` | 遠端節點最愛清單影子資料（F-35） |
 
 ### 6-1 訊息
@@ -262,6 +281,19 @@ SQLite 資料庫位於 `/data/mesh-node-mcp.db`（WAL 模式）。服務共用�
 - 操作者為通過驗證的 token 名稱，由認證 middleware 寫入 ASGI scope，工具透過 request context 取得。
 - 稽核紀錄的參數不包含訊息內容，只記錄長度。
 
+### 6-4 關注名單與歷史樣本（W-1～W-6）
+
+查詢類工具只回報節點目前的狀態，position、telemetry、nodeinfo 等封包在更新 SDK 的 NodeDB 副本後即丟棄。關注名單指定少數節點，將這些封包保存下來供趨勢查詢。
+
+- 擷取方式比照訊息（6-1）：`SampleRecorder` 註冊為 EventBridge listener，訂閱 `meshtastic.receive` 之下的 `position`、`user`、`telemetry`、`routing`、`traceroute`、`neighborinfo`，經記憶體佇列寫入資料庫。名單在記憶體保留一份（閘道節點 id、node num）的集合，因為 listener 在事件迴圈上執行，不可存取資料庫；新增與移除時同步更新。
+- 樣本時間採服務收到事件的時間，理由與訊息相同（節點時鐘可能落後或未校時）。
+- 保存每一個封包，不做間隔壓縮；節點在 client 重新連線時會重送暫存的封包，以（閘道節點、node num、類型、封包 id）的唯一索引去除重複。
+- 每筆樣本記錄封包的接收資訊：SNR、RSSI、跳數（`hop_start` 減 `hop_limit`）、channel 與是否經由 MQTT；內容本身以 JSON 存於 `payload`，欄位名為 snake_case。
+- 以 JSON 而非一欄一個欄位保存，是為了讓 telemetry 結構隨韌體演進時不需要資料遷移（W-5）：新增的感測器欄位會自動一起保存，某項指標在 telemetry 類別之間搬移後，以欄位名查詢的結果仍然連續。`kind` 記錄封包類型，`variant` 記錄 telemetry 的類別（`device`、`environment`、`power`、`air_quality`、`local_stats` 等），查詢時 `variant` 只用於篩選，不決定欄位位置。
+- 保留天數為 `storage.watch_retention_days`（預設 90），與訊息共用同一個定期清除迴圈。體積估算：一顆節點每 15 分鐘一次 position、每 30 分鐘一次 telemetry，約為每天 150 列、90 天 3 至 4 MB；每分鐘都有封包的節點 90 天約 30 MB。
+- 查詢工具 `watch_history` 有兩種模式：指定欄位時回傳時間序列與統計摘要（最小、最大、平均、首末值與變化量），序列會依查詢範圍分桶，點數有上限；未指定欄位時回傳原始樣本，筆數同樣有上限，避免大量資料灌入 Agent。
+- 關注名單項目屬於閘道節點，移除閘道節點時一併刪除；已保存的樣本保留至過期，不隨之刪除（與訊息的處理方式一致）。
+
 ## 7. 設定檔
 
 設定檔路徑預設為 `/config/config.yaml`，容器以唯讀方式掛載。token 等敏感值以環境變數提供。
@@ -281,6 +313,7 @@ gateways:
     transport: tcp
     host: 192.168.1.50
     port: 4403
+    restart: unless-stopped
   - id: desk-gw
     transport: serial
     device: /dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0
@@ -303,6 +336,7 @@ discovery:
 storage:
   path: /data/mesh-node-mcp.db
   message_retention_days: 30
+  watch_retention_days: 90
 
 logging:
   level: INFO
@@ -380,6 +414,7 @@ logging:
 │   │   ├── gateway_admin.py     # 新增、移除並保存動態閘道節點
 │   │   ├── nodes.py
 │   │   ├── messages.py
+│   │   ├── watch.py              # 關注名單、樣本擷取與歷史查詢
 │   │   ├── node_config.py       # 讀取與匯出設定
 │   │   ├── node_settings.py     # owner、config 區段、固定座標、最愛與忽略
 │   │   ├── security_keys.py     # 重新產生與設定金鑰對
@@ -407,6 +442,7 @@ logging:
 │           ├── discovery.py
 │           ├── nodes.py
 │           ├── messages.py
+│           ├── watch.py
 │           ├── config.py
 │           ├── settings.py
 │           ├── security.py
@@ -456,3 +492,4 @@ logging:
 | 容器內無 udev 時，`pyserial` 能否取得 USB VID/PID；`compose.serial-detect.yaml` 在 Linux 上的熱插拔行為 | DSC-1 |
 | OrbStack 轉接的 USB 序列埠在容器內的裝置路徑 | 部署文件 |
 | meshtasticd 模擬器映像檔能否用於 CI | 整合測試 |
+| 閘道節點自身的 telemetry 是否會以封包形式送給直連的 client（決定把閘道節點本身加入關注名單是否收得到樣本） | 6-4 |
