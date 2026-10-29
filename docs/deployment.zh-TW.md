@@ -107,6 +107,10 @@ WSL 發行版內執行 Docker Engine，之後比照 Linux 設定。
 
 修改後請執行 `check-config`；`disabled_tools` 中不存在的工具名稱會回報為錯誤。
 
+每個工具的 schema 都會隨每次請求送給 agent 的模型，其中寫入與高風險工具佔了
+大部分篇幅。若部署只需要監看 mesh，把它們列入 `disabled_tools`，既讓 agent 看不到
+這些工具，也讓模型每次請求要讀的內容少掉一大截。
+
 ## 資料與備份
 
 `mesh-node-mcp-data` volume 存放 SQLite 資料庫：收到與送出的訊息（保留

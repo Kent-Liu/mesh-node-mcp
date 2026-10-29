@@ -117,6 +117,11 @@ a bearer token.
 Run `check-config` after editing; unknown tool names in `disabled_tools` are
 reported as errors.
 
+Every tool's schema is sent to the agent's model on each request, and the write
+and dangerous tools account for most of that text. On a deployment that only
+needs to watch a mesh, listing them in `disabled_tools` both removes them from
+the agent's choices and leaves far less for the model to read on every request.
+
 ## Data and backups
 
 The `mesh-node-mcp-data` volume holds the SQLite database: received and sent
