@@ -12,9 +12,11 @@ from mesh_node_mcp.storage.repositories import (
     delete_messages_before,
     insert_audit,
     insert_message,
+    list_gateways,
     query_messages,
     recent_audit,
     update_delivery,
+    watched_nodes,
 )
 
 
@@ -143,3 +145,39 @@ def test_async_run_uses_worker_thread() -> None:
         return await database.run(lambda c: c.execute("SELECT 41 + 1").fetchone()[0])
 
     assert anyio.run(scenario) == 42
+
+
+def test_an_older_database_keeps_its_rows_when_upgraded(tmp_path: Path) -> None:
+    """A deployment upgrades in place, so migrations run against existing data."""
+    path = tmp_path / "db.sqlite"
+    conn = sqlite3.connect(path, isolation_level=None)
+    for version, script in enumerate(MIGRATIONS[:3], start=1):
+        conn.executescript(
+            "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);\n"
+            f"BEGIN;\n{script}\nINSERT INTO schema_version (version) VALUES ({version});\nCOMMIT;"
+        )
+    conn.execute(
+        "INSERT INTO gateways (id, transport, host, port, read_only, created_at) "
+        "VALUES ('old-gw', 'tcp', '192.0.2.10', 4403, 0, 1)"
+    )
+    conn.close()
+
+    database = Database(path)
+    database.open()
+    try:
+        assert database.run_sync(schema_version) == len(MIGRATIONS)
+        stored = database.run_sync(list_gateways)
+        # The gateway predates the restart policy and takes the default.
+        assert stored == [
+            {
+                "id": "old-gw",
+                "transport": "tcp",
+                "read_only": False,
+                "restart": "unless-stopped",
+                "host": "192.0.2.10",
+                "port": 4403,
+            }
+        ]
+        assert database.run_sync(watched_nodes) == set()
+    finally:
+        database.close()
