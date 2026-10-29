@@ -14,7 +14,12 @@ from mesh_node_mcp.mcp.tools.common import (
 )
 from mesh_node_mcp.safety.risk import Risk
 from mesh_node_mcp.services.operations import OperationResult
-from mesh_node_mcp.services.watch import WatchListResult, WatchService
+from mesh_node_mcp.services.watch import (
+    SampleKind,
+    WatchHistoryResult,
+    WatchListResult,
+    WatchService,
+)
 
 NodeArg = Annotated[
     str,
@@ -49,6 +54,28 @@ span they cover. Without `gateway`, the lists of all gateways are returned.
 Risk: read-only. Does not transmit on the mesh.
 """
 
+WATCH_HISTORY_DESCRIPTION = """\
+Read what was stored for a watched node, as a trend or as raw samples.
+
+With `fields`, each named field is returned as a time series grouped into
+intervals (the average within each interval) plus a summary with its lowest,
+highest, average, first and last value and the change between them: this is the
+way to answer "how did its battery change". Field names are the ones in a
+sample's `values`, such as battery_level, voltage, channel_utilization,
+temperature or air_util_tx. A field no telemetry in the period carried is
+listed in `missing_fields`.
+
+Without `fields`, the newest samples are returned with their full contents, for
+finding out what a node actually reports. Narrow with `kind` and `since_hours`;
+`total_samples` says how much the period holds, `truncated` whether more was
+stored than returned.
+
+Only what arrived while the node was watched is stored, and only for as long as
+the retention period in watch_list.
+
+Risk: read-only. Reads this service's database; does not transmit on the mesh.
+"""
+
 WATCH_ADD = ToolSpec(
     name="watch_add",
     title="Watch node",
@@ -70,7 +97,14 @@ WATCH_LIST = ToolSpec(
     risk=Risk.READ,
 )
 
-SPECS = (WATCH_ADD, WATCH_REMOVE, WATCH_LIST)
+WATCH_HISTORY = ToolSpec(
+    name="watch_history",
+    title="Node history",
+    description=WATCH_HISTORY_DESCRIPTION,
+    risk=Risk.READ,
+)
+
+SPECS = (WATCH_ADD, WATCH_REMOVE, WATCH_LIST, WATCH_HISTORY)
 
 
 def register(tools: ToolRegistrar, service: WatchService) -> None:
@@ -97,3 +131,37 @@ def register(tools: ToolRegistrar, service: WatchService) -> None:
     ) -> WatchListResult:
         with reported_failures():
             return await service.list_entries(gateway)
+
+    @tools.tool(WATCH_HISTORY)
+    async def watch_history(
+        gateway: GatewayArg,
+        node: NodeArg,
+        fields: Annotated[
+            list[str] | None,
+            Field(
+                max_length=8,
+                description="Field names to return as a series, for example ['battery_level']",
+            ),
+        ] = None,
+        kind: Annotated[SampleKind | None, Field(description="Only this packet type")] = None,
+        since_hours: Annotated[
+            int, Field(ge=1, le=2160, description="How far back to look; 2160 hours is 90 days")
+        ] = 24,
+        interval_minutes: Annotated[
+            int | None,
+            Field(ge=1, le=10080, description="Series interval; by default the period / 60"),
+        ] = None,
+        limit: Annotated[
+            int, Field(ge=1, le=1000, description="Raw samples to return when no fields are given")
+        ] = 200,
+    ) -> WatchHistoryResult:
+        with reported_failures():
+            return await service.history(
+                gateway,
+                node,
+                fields=fields,
+                kind=kind,
+                since_hours=since_hours,
+                interval_minutes=interval_minutes,
+                limit=limit,
+            )

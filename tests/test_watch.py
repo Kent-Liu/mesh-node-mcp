@@ -4,17 +4,32 @@ from typing import Any
 
 import anyio
 import pytest
+from mcp import Client
 
+from mesh_node_mcp.config import DEFAULT_WATCH_RETENTION_DAYS
 from mesh_node_mcp.errors import ToolFailure
 from mesh_node_mcp.gateway.events import MeshEvent
+from mesh_node_mcp.mcp.server import create_mcp_server
 from mesh_node_mcp.services.operations import OperationStatus
 from mesh_node_mcp.services.watch import (
     SampleRecorder,
+    WatchService,
     WatchSet,
     sample_from_packet,
 )
-from mesh_node_mcp.storage.repositories import delete_samples_before
-from tests.fakes import DirectCaller, FakeInterface, make_fixture
+from mesh_node_mcp.storage.repositories import (
+    SampleRecord,
+    delete_samples_before,
+    insert_sample,
+)
+from tests.fakes import (
+    DirectCaller,
+    FakeInterface,
+    StaticStatusSource,
+    connected_status,
+    make_fixture,
+    make_services,
+)
 
 RELAY = 0xA001
 RELAY_ID = "!0000a001"
@@ -130,11 +145,21 @@ def test_missing_hop_fields_leave_hops_unknown() -> None:
 
 
 class Recorded:
+    """A watch service, its in-memory list and a database, wired as the app does."""
+
     def __init__(self) -> None:
-        services, fixture = make_fixture(DirectCaller({"gw": FakeInterface()}))
-        self.services = services
+        caller = DirectCaller({"gw": FakeInterface()})
+        _, fixture = make_fixture(caller)
         self.database = fixture.database
         self.watched = WatchSet()
+        self.watch = WatchService(
+            caller,
+            StaticStatusSource([connected_status("gw")]),
+            fixture.database,
+            fixture.runner,
+            self.watched,
+            retention_days=DEFAULT_WATCH_RETENTION_DAYS,
+        )
 
     async def drain(self, events: list[MeshEvent]) -> None:
         """Feed events through a recorder and wait for them to be stored."""
@@ -206,7 +231,7 @@ def test_a_resent_packet_is_stored_once() -> None:
 
 def test_add_lists_and_remove() -> None:
     setup = Recorded()
-    watch = setup.services.watch
+    watch = setup.watch
 
     async def body() -> None:
         added = await watch.add("gw", "Ridge Relay", label="solar node", principal="desktop")
@@ -244,7 +269,7 @@ def test_add_lists_and_remove() -> None:
 
 def test_samples_are_counted_per_entry_and_survive_removal() -> None:
     setup = Recorded()
-    watch = setup.services.watch
+    watch = setup.watch
 
     async def body() -> None:
         await watch.add("gw", RELAY_ID)
@@ -263,7 +288,7 @@ def test_samples_are_counted_per_entry_and_survive_removal() -> None:
 
 def test_a_node_outside_the_nodedb_can_be_watched_by_id() -> None:
     setup = Recorded()
-    watch = setup.services.watch
+    watch = setup.watch
 
     async def body() -> None:
         result = await watch.add("gw", "!0000dead")
@@ -278,7 +303,7 @@ def test_a_node_outside_the_nodedb_can_be_watched_by_id() -> None:
 
 def test_removing_a_gateway_forgets_its_watch_list() -> None:
     setup = Recorded()
-    watch = setup.services.watch
+    watch = setup.watch
 
     async def body() -> None:
         await watch.add("gw", RELAY_ID)
@@ -306,3 +331,173 @@ def test_retention_removes_old_samples_only() -> None:
         assert len(setup.rows()) == 1
 
     anyio.run(body)
+
+
+def stored_sample(
+    setup: Recorded, *, minutes_ago: int, kind: str = "telemetry", **values: Any
+) -> None:
+    """Write one sample directly, so a history can span days without waiting."""
+    record = SampleRecord(
+        gateway_id="gw",
+        node_num=RELAY,
+        time=RECEIVED_AT - minutes_ago * 60,
+        kind=kind,
+        variant="device" if kind == "telemetry" else None,
+        packet_id=None,
+        rx_snr=-7.5,
+        hops=1,
+        payload=values,
+    )
+    setup.database.run_sync(lambda conn: insert_sample(conn, record))
+
+
+def test_history_returns_a_series_and_a_summary_per_field() -> None:
+    setup = Recorded()
+    setup.watched.add("gw", RELAY)
+    for minutes, battery, voltage in (
+        (24 * 60, 95, 4.1),
+        (18 * 60, 88, 4.0),
+        (12 * 60, 80, 3.9),
+        (6 * 60, 71, 3.8),
+        (30, 64, 3.7),
+    ):
+        stored_sample(setup, minutes_ago=minutes, battery_level=battery, voltage=voltage)
+
+    async def body() -> None:
+        result = await setup.watch.history(
+            "gw",
+            RELAY_ID,
+            fields=["batteryLevel", "voltage", "temperature"],
+            since_hours=48,
+            now=RECEIVED_AT,
+        )
+        assert result.total_samples == 5
+        assert result.watched is True
+        # Field names are accepted in either spelling.
+        battery = next(s for s in result.summary if s.field == "battery_level")
+        assert (battery.samples, battery.min, battery.max) == (5, 64.0, 95.0)
+        assert (battery.first, battery.last, battery.change) == (95.0, 64.0, -31.0)
+        assert battery.average == 79.6
+        assert [s.field for s in result.summary] == ["battery_level", "voltage"]
+        # A field none of the samples carry is named rather than silently absent.
+        assert result.missing_fields == ["temperature"]
+        assert result.interval_minutes == 48 * 60 // 60
+        assert 1 < len(result.series) <= 60
+        assert result.series[0].time < result.series[-1].time
+        assert result.series[-1].values["battery_level"] == 64.0
+        assert result.samples == []
+
+    anyio.run(body)
+
+
+def test_series_intervals_average_what_falls_into_them() -> None:
+    setup = Recorded()
+    setup.watched.add("gw", RELAY)
+    stored_sample(setup, minutes_ago=50, battery_level=80)
+    stored_sample(setup, minutes_ago=40, battery_level=70)
+    stored_sample(setup, minutes_ago=10, battery_level=60)
+
+    async def body() -> None:
+        result = await setup.watch.history(
+            "gw",
+            RELAY_ID,
+            fields=["battery_level"],
+            since_hours=1,
+            interval_minutes=30,
+            now=RECEIVED_AT,
+        )
+        assert result.interval_minutes == 30
+        assert [point.values["battery_level"] for point in result.series] == [75.0, 60.0]
+
+    anyio.run(body)
+
+
+def test_history_without_fields_returns_the_newest_samples() -> None:
+    setup = Recorded()
+    setup.watched.add("gw", RELAY)
+    stored_sample(setup, minutes_ago=30, battery_level=70)
+    stored_sample(setup, minutes_ago=10, battery_level=69)
+    stored_sample(setup, minutes_ago=5, kind="position", latitude=25.03)
+
+    async def body() -> None:
+        result = await setup.watch.history("gw", RELAY_ID, limit=2, now=RECEIVED_AT)
+        assert result.total_samples == 3
+        assert result.truncated is True
+        assert [item.kind for item in result.samples] == ["position", "telemetry"]
+        assert result.samples[0].values == {"latitude": 25.03}
+        assert (result.samples[0].snr, result.samples[0].hops) == (-7.5, 1)
+        assert result.series == [] and result.summary == []
+
+        only_telemetry = await setup.watch.history(
+            "gw", RELAY_ID, kind="telemetry", now=RECEIVED_AT
+        )
+        assert only_telemetry.total_samples == 2
+        assert only_telemetry.truncated is False
+
+    anyio.run(body)
+
+
+def test_history_of_an_unwatched_node_says_so() -> None:
+    setup = Recorded()
+
+    async def body() -> None:
+        result = await setup.watch.history("gw", RELAY_ID, now=RECEIVED_AT)
+        assert result.watched is False
+        assert result.total_samples == 0
+        assert result.note is not None and "watch_add" in result.note
+
+    anyio.run(body)
+
+
+def test_history_ignores_samples_outside_the_period_and_non_numeric_fields() -> None:
+    setup = Recorded()
+    setup.watched.add("gw", RELAY)
+    stored_sample(setup, minutes_ago=5 * 24 * 60, battery_level=99)
+    stored_sample(setup, minutes_ago=30, battery_level=50)
+    stored_sample(setup, minutes_ago=20, kind="routing", error_reason="NONE")
+
+    async def body() -> None:
+        result = await setup.watch.history(
+            "gw",
+            RELAY_ID,
+            fields=["battery_level", "error_reason"],
+            since_hours=24,
+            now=RECEIVED_AT,
+        )
+        assert result.total_samples == 2
+        summary = {s.field: s for s in result.summary}
+        assert summary["battery_level"].samples == 1
+        # A reason code has no trend, so it is not turned into a number.
+        assert result.missing_fields == ["error_reason"]
+
+    anyio.run(body)
+
+
+def test_watch_tools_through_an_mcp_client() -> None:
+    server = create_mcp_server(make_services(DirectCaller({"gw": FakeInterface()})))
+
+    async def scenario() -> None:
+        async with Client(server) as client:
+            added = await client.call_tool("watch_add", {"gateway": "gw", "node": RELAY_ID})
+            assert added.is_error is False
+            assert added.structured_content is not None
+            assert added.structured_content["status"] == "applied"
+
+            listed = await client.call_tool("watch_list", {})
+            assert listed.structured_content is not None
+            assert listed.structured_content["entries"][0]["node"] == RELAY_ID
+
+            history = await client.call_tool(
+                "watch_history",
+                {"gateway": "gw", "node": RELAY_ID, "fields": ["battery_level"]},
+            )
+            assert history.is_error is False
+            assert history.structured_content is not None
+            assert history.structured_content["watched"] is True
+            assert history.structured_content["missing_fields"] == ["battery_level"]
+
+            removed = await client.call_tool("watch_remove", {"gateway": "gw", "node": RELAY_ID})
+            assert removed.structured_content is not None
+            assert removed.structured_content["status"] == "applied"
+
+    anyio.run(scenario)

@@ -442,3 +442,66 @@ def insert_sample(conn: sqlite3.Connection, record: SampleRecord) -> bool:
 
 def delete_samples_before(conn: sqlite3.Connection, cutoff: int) -> int:
     return conn.execute("DELETE FROM node_samples WHERE time < ?", (cutoff,)).rowcount
+
+
+@dataclass(frozen=True, slots=True)
+class SampleQuery:
+    gateway_id: str
+    node_num: int
+    kind: str | None = None
+    variant: str | None = None
+    since: int | None = None
+    until: int | None = None
+    limit: int = 200
+    newest_first: bool = True
+
+
+def _sample_filter(query: SampleQuery) -> tuple[str, list[Any]]:
+    clauses = ["gateway_id = ?", "node_num = ?"]
+    params: list[Any] = [query.gateway_id, query.node_num]
+    for column, value in (
+        ("kind", query.kind),
+        ("variant", query.variant),
+    ):
+        if value is not None:
+            clauses.append(f"{column} = ?")
+            params.append(value)
+    if query.since is not None:
+        clauses.append("time >= ?")
+        params.append(query.since)
+    if query.until is not None:
+        clauses.append("time <= ?")
+        params.append(query.until)
+    return " AND ".join(clauses), params
+
+
+def query_samples(conn: sqlite3.Connection, query: SampleQuery) -> list[SampleRecord]:
+    where, params = _sample_filter(query)
+    order = "DESC" if query.newest_first else "ASC"
+    rows = conn.execute(
+        f"SELECT * FROM node_samples WHERE {where} ORDER BY time {order}, id {order} LIMIT ?",
+        [*params, query.limit],
+    ).fetchall()
+    return [
+        SampleRecord(
+            gateway_id=row["gateway_id"],
+            node_num=row["node_num"],
+            time=row["time"],
+            kind=row["kind"],
+            variant=row["variant"],
+            packet_id=row["packet_id"],
+            rx_snr=row["rx_snr"],
+            rx_rssi=row["rx_rssi"],
+            hops=row["hops"],
+            channel_index=row["channel_index"],
+            via_mqtt=bool(row["via_mqtt"]),
+            payload=json.loads(row["payload"]),
+        )
+        for row in rows
+    ]
+
+
+def count_samples(conn: sqlite3.Connection, query: SampleQuery) -> int:
+    where, params = _sample_filter(query)
+    row = conn.execute(f"SELECT COUNT(*) FROM node_samples WHERE {where}", params).fetchone()
+    return int(row[0])

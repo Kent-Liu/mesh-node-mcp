@@ -61,6 +61,7 @@ def test_tools_are_listed_in_stable_order_with_declared_risk() -> None:
         "watch_add",
         "watch_remove",
         "watch_list",
+        "watch_history",
         "node_set_owner",
         "config_set",
         "position_set_fixed",

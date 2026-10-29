@@ -15,8 +15,9 @@ from __future__ import annotations
 
 import logging
 import time
+from dataclasses import replace
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 import anyio
 from pydantic import BaseModel, Field
@@ -35,13 +36,16 @@ from mesh_node_mcp.services.nodes import resolve_node, snake_case, snapshot_node
 from mesh_node_mcp.services.operations import OperationPlan, OperationResult, OperationRunner
 from mesh_node_mcp.storage.database import Database
 from mesh_node_mcp.storage.repositories import (
+    SampleQuery,
     SampleRecord,
     WatchEntry,
+    count_samples,
     delete_watch_entries,
     delete_watch_entry,
     insert_sample,
     insert_watch_entry,
     list_watch_entries,
+    query_samples,
     watched_nodes,
 )
 
@@ -68,7 +72,18 @@ _DECODED_KEY: dict[str, str] = {
     "neighborinfo": "neighborinfo",
 }
 
+type SampleKind = Literal[
+    "position", "nodeinfo", "telemetry", "routing", "traceroute", "neighborinfo"
+]
+
 RECORDER_BUFFER = 1000
+
+# A series is grouped into this many points unless an interval is given, and
+# never returns more than MAX_SERIES_POINTS; MAX_SCANNED_SAMPLES bounds how much
+# is read to build one.
+SERIES_POINTS = 60
+MAX_SERIES_POINTS = 500
+MAX_SCANNED_SAMPLES = 20000
 
 
 class WatchSet:
@@ -217,6 +232,60 @@ class WatchListResult(BaseModel):
     kinds: list[str] = Field(description="Packet types stored for these nodes")
 
 
+class FieldSummary(BaseModel):
+    field: str
+    samples: int
+    min: float
+    max: float
+    average: float
+    first: float
+    last: float
+    change: float = Field(description="Last value minus first value")
+
+
+class SeriesPoint(BaseModel):
+    time: datetime = Field(description="Start of the interval")
+    values: dict[str, float] = Field(
+        description="Average of each requested field within the interval"
+    )
+
+
+class SampleItem(BaseModel):
+    time: datetime
+    kind: str
+    variant: str | None = None
+    snr: float | None = None
+    rssi: int | None = None
+    hops: int | None = Field(default=None, description="Hops taken; 0 means heard directly")
+    via_mqtt: bool = False
+    values: dict[str, Any] = Field(description="The packet's contents, by field name")
+
+
+class WatchHistoryResult(BaseModel):
+    gateway: str
+    node: str
+    name: str | None = None
+    watched: bool = Field(description="Whether this node is currently on the watch list")
+    since: datetime
+    until: datetime
+    total_samples: int = Field(description="Samples stored in this period, before any limit")
+    interval_minutes: int | None = Field(
+        default=None, description="Interval the series is grouped into"
+    )
+    series: list[SeriesPoint] = Field(default_factory=list)
+    summary: list[FieldSummary] = Field(default_factory=list)
+    missing_fields: list[str] = Field(
+        default_factory=list, description="Requested fields with no numeric value in this period"
+    )
+    samples: list[SampleItem] = Field(
+        default_factory=list, description="Raw samples, newest first; empty when fields were given"
+    )
+    truncated: bool = Field(
+        default=False, description="More samples exist than were returned or aggregated"
+    )
+    note: str | None = None
+
+
 class WatchService:
     def __init__(
         self,
@@ -310,7 +379,7 @@ class WatchService:
         resolved: dict[str, Any] = {}
 
         async def plan() -> OperationPlan:
-            num = await self._resolve_watched(gateway, node)
+            num, _ = await self._resolve_stored(gateway, node)
             resolved["num"] = num
             if (gateway, num) not in self._watched:
                 return OperationPlan(
@@ -394,14 +463,83 @@ class WatchService:
         )
         return num, name
 
-    async def _resolve_watched(self, gateway: str, ref: str) -> int:
-        """Like _resolve, but a node that left the NodeDB can still be removed."""
+    async def history(
+        self,
+        gateway: str,
+        node: str,
+        *,
+        fields: list[str] | None = None,
+        kind: SampleKind | None = None,
+        since_hours: int = 24,
+        interval_minutes: int | None = None,
+        limit: int = 200,
+        now: int | None = None,
+    ) -> WatchHistoryResult:
+        num, name = await self._resolve_stored(gateway, node)
+        until = now if now is not None else int(time.time())
+        since = until - since_hours * 3600
+        base = SampleQuery(gateway_id=gateway, node_num=num, kind=kind, since=since, until=until)
+        total = await self._database.run(lambda conn: count_samples(conn, base))
+        result = WatchHistoryResult(
+            gateway=gateway,
+            node=_node_id(num),
+            name=name,
+            watched=(gateway, num) in self._watched,
+            since=_moment(since) or datetime.fromtimestamp(0, UTC),
+            until=_moment(until) or datetime.fromtimestamp(0, UTC),
+            total_samples=total,
+        )
+        if not result.watched and total == 0:
+            result.note = (
+                f"Node {_node_id(num)} is not on this gateway's watch list, so nothing is "
+                "stored for it. Call watch_add to start storing what it sends."
+            )
+            return result
+
+        if fields:
+            wanted = [snake_case(field) for field in fields]
+            rows = await self._database.run(
+                lambda conn: query_samples(
+                    conn, replace(base, limit=MAX_SCANNED_SAMPLES, newest_first=False)
+                )
+            )
+            interval = interval_minutes or _interval_for(since, until)
+            result.interval_minutes = interval
+            result.series, result.summary = _series(rows, wanted, interval * 60)
+            result.missing_fields = [
+                field for field in wanted if field not in {s.field for s in result.summary}
+            ]
+            result.truncated = len(rows) >= MAX_SCANNED_SAMPLES
+            return result
+
+        rows = await self._database.run(
+            lambda conn: query_samples(conn, replace(base, limit=limit))
+        )
+        result.samples = [
+            SampleItem(
+                time=_moment(row.time) or datetime.fromtimestamp(0, UTC),
+                kind=row.kind,
+                variant=row.variant,
+                snr=row.rx_snr,
+                rssi=row.rx_rssi,
+                hops=row.hops,
+                via_mqtt=row.via_mqtt,
+                values=row.payload,
+            )
+            for row in rows
+        ]
+        result.truncated = total > len(rows)
+        return result
+
+    async def _resolve_stored(self, gateway: str, ref: str) -> tuple[int, str | None]:
+        """Like _resolve, but a node that left the NodeDB can still be addressed."""
         explicit = _explicit_num(ref)
         if explicit is not None:
             lookup_status(self._statuses, gateway)
-            return explicit
+            names = await self._names({gateway})
+            return explicit, names.get((gateway, explicit))
         try:
-            num, _ = await self._resolve(gateway, ref)
+            return await self._resolve(gateway, ref)
         except ToolFailure as failure:
             if failure.code in {"node_not_found", "gateway_not_connected"}:
                 raise ToolFailure(
@@ -410,7 +548,6 @@ class WatchService:
                     hint="Pass the node id shown by watch_list, for example !a1b2c3d4.",
                 ) from None
             raise
-        return num
 
     async def _names(self, gateways: set[str]) -> dict[tuple[str, int], str | None]:
         names: dict[tuple[str, int], str | None] = {}
@@ -423,6 +560,63 @@ class WatchService:
                 if "num" in node:
                     names[(gateway, int(node["num"]))] = (node.get("user") or {}).get("longName")
         return names
+
+
+def _interval_for(since: int, until: int) -> int:
+    """Interval in minutes that fits the period into at most SERIES_POINTS points."""
+    minutes = max(1, (until - since) // 60)
+    return max(1, -(-minutes // SERIES_POINTS))
+
+
+def _series(
+    rows: list[SampleRecord], fields: list[str], bucket_seconds: int
+) -> tuple[list[SeriesPoint], list[FieldSummary]]:
+    """Group numeric values into intervals and summarise each field over all of them.
+
+    Rows arrive oldest first. Only numeric values are usable: a field such as a
+    routing error reason has no trend.
+    """
+    buckets: dict[int, dict[str, list[float]]] = {}
+    overall: dict[str, list[float]] = {}
+    for row in rows:
+        start = row.time - row.time % bucket_seconds
+        for field in fields:
+            value = _numeric(row.payload.get(field))
+            if value is None:
+                continue
+            buckets.setdefault(start, {}).setdefault(field, []).append(value)
+            overall.setdefault(field, []).append(value)
+
+    points = [
+        SeriesPoint(
+            time=datetime.fromtimestamp(start, UTC),
+            values={
+                field: round(sum(values) / len(values), 4)
+                for field, values in sorted(items.items())
+            },
+        )
+        for start, items in sorted(buckets.items())
+    ]
+    summaries = [
+        FieldSummary(
+            field=field,
+            samples=len(values),
+            min=min(values),
+            max=max(values),
+            average=round(sum(values) / len(values), 4),
+            first=values[0],
+            last=values[-1],
+            change=round(values[-1] - values[0], 4),
+        )
+        for field, values in sorted(overall.items())
+    ]
+    return points[-MAX_SERIES_POINTS:], summaries
+
+
+def _numeric(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    return float(value)
 
 
 def _node_id(num: int) -> str:
