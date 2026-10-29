@@ -35,7 +35,8 @@ Show the latest telemetry a gateway has received from a node: device,
 environment, air quality and power metrics and local stats, when present.
 
 Values may be old; check the node's `last_heard`. This tool does not ask the
-node for fresh data.
+node for fresh data. Only the newest values per node are kept, in memory: there
+is no history to query, and the values are gone after a restart.
 
 Risk: read-only. Uses state already held by the service; nothing is sent on the mesh.
 """

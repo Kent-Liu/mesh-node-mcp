@@ -15,6 +15,7 @@ from mesh_node_mcp.mcp.tools.common import (
 )
 from mesh_node_mcp.safety.risk import Risk
 from mesh_node_mcp.services.channel_admin import (
+    CHANNEL_NAME_MAX_BYTES,
     MAX_CHANNELS,
     PSK_DESCRIPTION,
     ChannelAdminService,
@@ -177,7 +178,13 @@ def register(
     @tools.tool(CHANNEL_ADD)
     async def channel_add(
         gateway: GatewayArg,
-        name: Annotated[str, Field(min_length=1, description="Channel name")],
+        name: Annotated[
+            str,
+            Field(
+                min_length=1,
+                description=f"Channel name, up to {CHANNEL_NAME_MAX_BYTES} UTF-8 bytes",
+            ),
+        ],
         ctx: Context,
         psk: PskArg = None,
         uplink_enabled: UplinkArg = None,
@@ -201,7 +208,10 @@ def register(
         gateway: GatewayArg,
         index: ChannelIndexArg,
         ctx: Context,
-        name: Annotated[str | None, Field(description="New channel name")] = None,
+        name: Annotated[
+            str | None,
+            Field(description=f"New channel name, up to {CHANNEL_NAME_MAX_BYTES} UTF-8 bytes"),
+        ] = None,
         psk: PskArg = None,
         uplink_enabled: UplinkArg = None,
         downlink_enabled: DownlinkArg = None,

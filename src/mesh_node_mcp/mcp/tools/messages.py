@@ -5,6 +5,7 @@ from typing import Annotated, Literal
 from mcp.server.mcpserver import Context
 from pydantic import Field
 
+from mesh_node_mcp.config import DEFAULT_MESSAGE_RETENTION_DAYS
 from mesh_node_mcp.mcp.tools.common import (
     GatewayArg,
     ToolRegistrar,
@@ -33,11 +34,15 @@ rate limited per gateway and refused on read-only gateways. Every call is
 recorded in the audit log.
 """
 
-MESSAGE_LIST_DESCRIPTION = """\
+MESSAGE_LIST_DESCRIPTION = f"""\
 List text messages this service has recorded for a gateway, newest first:
 messages received since the service started watching the gateway, and messages
 sent through it. Messages sent or received while the service was not running
 are not available.
+
+Messages older than the retention period the operator set
+({DEFAULT_MESSAGE_RETENTION_DAYS} days by default) have been deleted, so a long
+`since_minutes` can cover more than the history that exists.
 
 Risk: read-only. Reads this service's message history; nothing is sent on the mesh.
 """

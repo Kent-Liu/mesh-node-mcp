@@ -118,7 +118,7 @@ def register(tools: ToolRegistrar, service: BackupService) -> None:
         node: Annotated[
             str | None, Field(description="Only backups of this node id, such as !a1b2c3d4")
         ] = None,
-        limit: Annotated[int, Field(ge=1, le=200)] = 50,
+        limit: Annotated[int, Field(ge=1, le=200, description="Maximum backups to return")] = 50,
     ) -> BackupListResult:
         with reported_failures():
             return await service.list_stored(node=node, limit=limit)

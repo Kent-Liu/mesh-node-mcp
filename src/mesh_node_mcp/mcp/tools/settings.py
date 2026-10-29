@@ -158,8 +158,12 @@ def register(tools: ToolRegistrar, service: NodeSettingsService) -> None:
     async def node_set_owner(
         gateway: GatewayArg,
         ctx: Context,
-        long_name: Annotated[str | None, Field(description="Long name")] = None,
-        short_name: Annotated[str | None, Field(description="Short name")] = None,
+        long_name: Annotated[
+            str | None, Field(description="Long name, up to 39 UTF-8 bytes")
+        ] = None,
+        short_name: Annotated[
+            str | None, Field(description="Short name, up to 4 UTF-8 bytes")
+        ] = None,
         is_unmessagable: Annotated[
             bool | None, Field(description="True if the node does not accept direct messages")
         ] = None,

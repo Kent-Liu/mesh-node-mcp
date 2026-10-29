@@ -92,9 +92,12 @@ class DiscoveryConfig(_Model):
     connect_timeout_seconds: float = Field(default=1.5, gt=0, le=30)
 
 
+DEFAULT_MESSAGE_RETENTION_DAYS = 30
+
+
 class StorageConfig(_Model):
     path: Path = Path("/data/mesh-node-mcp.db")
-    message_retention_days: int = Field(default=30, ge=1)
+    message_retention_days: int = Field(default=DEFAULT_MESSAGE_RETENTION_DAYS, ge=1)
 
 
 class LoggingConfig(_Model):
