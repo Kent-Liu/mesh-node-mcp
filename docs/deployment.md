@@ -122,11 +122,44 @@ and dangerous tools account for most of that text. On a deployment that only
 needs to watch a mesh, listing them in `disabled_tools` both removes them from
 the agent's choices and leaves far less for the model to read on every request.
 
+## Sharing a node with other clients
+
+A node serves one TCP client at a time: a phone app on Wi-Fi and this service
+take the connection from each other in turn. `gateway_stop` closes the
+connection and keeps it closed, so the node is free until `gateway_start`. It
+works for gateways from the configuration file as well, because it changes no
+configuration, and the stop is remembered across restarts of the service.
+
+`gateways[].restart` decides what happens after an unplanned drop:
+
+| Value | Behaviour |
+|---|---|
+| `unless-stopped` (default) | Reconnect with a backoff; stay down after `gateway_stop` |
+| `no` | Connect once at startup; stay down after any drop until `gateway_start` |
+
+Use `no` for a node you mostly use from a phone and only occasionally through
+an agent. `gateway_list` reports `stopped_since` and `stopped_reason`, which
+tells a gap in the message history from a node that went quiet.
+
+## Watching nodes over time
+
+Query tools report a node's current state only. `watch_add` puts a node on a
+gateway's watch list, and from then on everything it sends is stored, so
+`watch_history` can show how, say, its battery developed over weeks. Samples
+are kept for `storage.watch_retention_days` (90 by default).
+
+Each watched node writes roughly 150 rows a day when it reports position every
+15 minutes and telemetry every 30, which is a few megabytes over 90 days; a
+node that sends something every minute is closer to 30 MB. Keep the list to the
+nodes you actually follow, and shorten the retention on a small device such as
+a Raspberry Pi.
+
 ## Data and backups
 
 The `mesh-node-mcp-data` volume holds the SQLite database: received and sent
-messages (kept for `storage.message_retention_days`), the audit log, gateways
-added with `gateway_add`, and node backups taken with `config_backup`. Node
+messages (kept for `storage.message_retention_days`), samples of watched nodes
+(kept for `storage.watch_retention_days`), the audit log, gateways added with
+`gateway_add`, and node backups taken with `config_backup`. Node
 backups contain the nodes' secrets (private key, Wi-Fi password, channel and
 MQTT keys), so treat the volume and any copy of it as sensitive, and remove
 backups you no longer need with `config_backup_delete`. Back the volume up with
@@ -157,7 +190,9 @@ connection state. Set `logging.format: json` for log collectors and
 | Symptom | Likely cause |
 |---|---|
 | Gateway stays `connecting` or `disconnected`, but the node answers from the host | macOS Local Network permission (see above), or a firewall between the container network and the node |
-| Gateway reconnects every few seconds or minutes | Another TCP client (phone app, CLI, second service) is using the same node |
+| Gateway reconnects every few seconds or minutes | Another TCP client (phone app, CLI, second service) is using the same node; `gateway_stop` hands the node over for as long as you need it |
+| Gateway stays `stopped` | Someone called `gateway_stop`, or the connection dropped and `restart` is `no`; `gateway_start` connects again |
+| `watch_history` returns nothing | The node was put on the list after the period asked about, or is not on it at all; nothing is stored retroactively |
 | `Permission denied` opening a serial device | Device group differs from `dialout`; add its GID with `group_add` |
 | Board restarts when probed | Opening the port toggled DTR/RTS on some USB bridges; probe only the port you mean |
 | `discovery_serial_ports` shows nothing | The device is not passed into the container; use `devices` or the serial-detect override (Linux) |

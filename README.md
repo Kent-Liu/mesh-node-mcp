@@ -13,6 +13,9 @@ the CLI, and ships as a container image for amd64 and arm64.
 - Several directly connected nodes ("gateways") in one service, each with its
   own command queue and automatic reconnect
 - Read tools answer from the state the node already sent, without transmitting
+- A watch list keeps what chosen nodes report, for trends over weeks
+- A gateway's connection can be stopped, handing the node's single TCP slot
+  back without stopping the service
 - Writes show a "current → new" diff; dangerous changes need a one-time
   confirmation code
 - Read-only mode, per-tool disabling, mesh rate limiting and an audit log
@@ -94,6 +97,8 @@ risk of that call.
 | `gateway_list` | read | Gateways, connection state, firmware, read-only reasons |
 | `gateway_add` | write | Add a gateway at runtime (kept across restarts) |
 | `gateway_remove` | write | Remove a gateway added at runtime |
+| `gateway_stop` | write | Close a gateway's connection and keep it closed, freeing the node |
+| `gateway_start` | write | Connect to a stopped gateway again |
 | `node_get_info` | read | Owner, hardware, firmware, role, battery, channel utilization |
 | `node_list` | read | Nodes in the NodeDB with SNR, hops, last heard, position |
 | `telemetry_get` | read | Latest telemetry the gateway has received |
@@ -101,6 +106,10 @@ risk of that call.
 | `traceroute` | write | Trace the route to a node |
 | `message_send` | write | Send a text message to a channel or a node, with ACK tracking |
 | `message_list` | read | Messages received and sent |
+| `watch_add` | write | Keep what a node sends, for trend queries |
+| `watch_remove` | write | Stop keeping a node's packets |
+| `watch_list` | read | Watched nodes, stored sample counts and the period they cover |
+| `watch_history` | read | A watched node's history as a field trend or as raw samples |
 | `channel_list` | read | Channels, with key type instead of key |
 | `channel_add` | write | Add a channel |
 | `channel_set` | dangerous | Change a channel |
@@ -155,13 +164,17 @@ with its default. The main sections:
 |---|---|
 | `server` | Listen address, port and endpoint path |
 | `auth.tokens` | Named tokens; each names the environment variable holding its value |
-| `gateways` | Nodes connected at startup (`tcp` with `host`/`port`, or `serial` with `device`), optionally `read_only` |
+| `gateways` | Nodes connected at startup (`tcp` with `host`/`port`, or `serial` with `device`), optionally `read_only` and `restart` |
 | `safety` | Global `read_only`, `disabled_tools`, confirmation lifetime, mesh rate limit, `expose_channel_keys` |
 | `discovery` | Largest scan range (default /22), concurrency and timeout |
-| `storage` | Database path and message retention |
+| `storage` | Database path, message retention and watch list retention |
 | `logging` | Level and `text` or `json` output |
 
-Gateways listed in the file cannot be removed through MCP. Tools named in
+Gateways listed in the file cannot be removed through MCP, but they can be
+stopped and started, which changes no configuration. `restart` decides what
+happens after an unplanned drop: `unless-stopped` (the default) reconnects with
+a backoff, `no` leaves the gateway down until `gateway_start`. A stop made
+through MCP also survives a restart of the service. Tools named in
 `disabled_tools`, and every non-read tool when `safety.read_only` is on, are not
 registered at all, so agents never see them.
 

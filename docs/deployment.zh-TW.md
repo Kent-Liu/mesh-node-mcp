@@ -111,10 +111,38 @@ WSL 發行版內執行 Docker Engine，之後比照 Linux 設定。
 大部分篇幅。若部署只需要監看 mesh，把它們列入 `disabled_tools`，既讓 agent 看不到
 這些工具，也讓模型每次請求要讀的內容少掉一大截。
 
+## 與其他 client 共用節點
+
+節點同一時間只服務一個 TCP client：手機 App 與本服務會互相把連線搶走。
+`gateway_stop` 會關閉連線並維持關閉，節點在呼叫 `gateway_start` 之前都是空的。
+因為不變更任何設定，設定檔中宣告的閘道節點同樣適用；停止狀態在服務重啟後仍然保留。
+
+`gateways[].restart` 決定非預期斷線後的行為：
+
+| 值 | 行為 |
+|---|---|
+| `unless-stopped`（預設） | 以指數退避重連；`gateway_stop` 之後維持停止 |
+| `no` | 只在服務啟動時連線一次；任何斷線後維持停止，直到 `gateway_start` |
+
+平常以手機使用、只偶爾交給 Agent 的節點適合設為 `no`。`gateway_list` 會回報
+`stopped_since` 與 `stopped_reason`，可用來區分訊息紀錄的空白是服務沒連線，還是
+節點本身安靜。
+
+## 長期觀察節點
+
+查詢類工具只回報節點目前的狀態。`watch_add` 把節點加入某個閘道節點的關注名單，
+之後它送來的資料都會被保存，`watch_history` 便能呈現例如電量在數週內的變化。樣本
+保留 `storage.watch_retention_days` 天（預設 90）。
+
+一顆關注節點若每 15 分鐘報一次位置、每 30 分鐘報一次 telemetry，大約每天 150 列，
+90 天約數 MB；每分鐘都有封包的節點 90 天則接近 30 MB。名單只放真正要追蹤的節點；
+在 Raspberry Pi 這類小型裝置上可把保留天數調短。
+
 ## 資料與備份
 
 `mesh-node-mcp-data` volume 存放 SQLite 資料庫：收到與送出的訊息（保留
-`storage.message_retention_days` 天）、稽核紀錄、以 `gateway_add` 新增的閘道節點，
+`storage.message_retention_days` 天）、關注節點的樣本（保留
+`storage.watch_retention_days` 天）、稽核紀錄、以 `gateway_add` 新增的閘道節點，
 以及以 `config_backup` 建立的節點備份。節點備份含有節點的秘密（私鑰、Wi-Fi 密碼、
 channel 與 MQTT 金鑰），這個 volume 及其任何複本都要當成機密資料保管，不再需要的
 備份請以 `config_backup_delete` 刪除。請在服務停止時備份 volume：
@@ -142,7 +170,9 @@ unhealthy，因此節點離線不會導致容器反覆重啟；連線狀態請�
 | 狀況 | 可能原因 |
 |---|---|
 | 閘道節點一直是 `connecting` 或 `disconnected`，但 host 連得到節點 | macOS 區域網路權限（見上文），或容器網路與節點之間有防火牆 |
-| 閘道節點每隔幾秒或幾分鐘就重新連線 | 有其他 TCP client（手機 App、CLI、另一份服務）在使用同一顆節點 |
+| 閘道節點每隔幾秒或幾分鐘就重新連線 | 有其他 TCP client（手機 App、CLI、另一份服務）在使用同一顆節點；需要時可用 `gateway_stop` 把節點讓出去 |
+| 閘道節點一直是 `stopped` | 有人呼叫過 `gateway_stop`，或斷線後 `restart` 設為 `no`；以 `gateway_start` 重新連線 |
+| `watch_history` 查不到資料 | 節點是在查詢期間之後才加入名單，或根本不在名單上；加入前的資料不會回溯保存 |
 | 開啟序列埠出現 `Permission denied` | 裝置群組不是 `dialout`；以 `group_add` 加入其 GID |
 | 探測時板子重新開機 | 部分 USB 橋接晶片在開啟序列埠時觸發 DTR/RTS；只探測確定要用的序列埠 |
 | `discovery_serial_ports` 沒有任何結果 | 裝置沒有傳進容器；使用 `devices` 或 serial-detect 覆寫檔（Linux） |
