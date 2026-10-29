@@ -443,6 +443,7 @@ def connected_status(
         address="192.0.2.10:4403",
         source="config",
         state=ConnectionState.CONNECTED,
+        restart="unless-stopped",
         read_only=bool(reasons),
         read_only_reasons=reasons,
     )

@@ -8,7 +8,7 @@ from typing import Protocol
 from mesh_node_mcp.errors import ToolFailure
 from mesh_node_mcp.gateway.connection import MeshInterfaceLike
 from mesh_node_mcp.gateway.manager import GatewayNotConnectedError, GatewayNotFoundError
-from mesh_node_mcp.gateway.models import GatewayStatus
+from mesh_node_mcp.gateway.models import ConnectionState, GatewayStatus
 from mesh_node_mcp.gateway.worker import WorkerTimeoutError
 
 # Reads of state the SDK already holds in memory; no round trip to the node.
@@ -57,10 +57,16 @@ async def call_gateway[T](
         ) from None
     except GatewayNotConnectedError as exc:
         detail = f" (last error: {exc.last_error})" if exc.last_error else ""
+        # While stopped nothing reconnects on its own, so waiting would never end.
+        hint = (
+            "Call gateway_start to connect again, or gateway_list for why it stopped."
+            if exc.state is ConnectionState.STOPPED
+            else "The service reconnects automatically; check gateway_list for next_retry_at."
+        )
         raise ToolFailure(
             "gateway_not_connected",
             f"gateway '{gateway_id}' is {exc.state}{detail}",
-            hint="The service reconnects automatically; check gateway_list for next_retry_at.",
+            hint=hint,
         ) from None
     except WorkerTimeoutError as exc:
         raise ToolFailure(

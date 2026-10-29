@@ -20,6 +20,10 @@ gateways:
     transport: tcp
     host: 192.168.1.50
     port: 4403
+    # unless-stopped (default): reconnect after an unplanned drop, stay down
+    # after gateway_stop. no: connect once at startup, stay down after a drop
+    # until gateway_start.
+    restart: unless-stopped
   - id: desk-gw
     transport: serial
     # Prefer the stable /dev/serial/by-id/ path over /dev/ttyUSB0 or /dev/ttyACM0.

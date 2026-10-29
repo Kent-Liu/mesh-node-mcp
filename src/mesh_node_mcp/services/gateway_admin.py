@@ -1,15 +1,17 @@
-"""Adding and removing gateways through MCP (C-3).
+"""Managing the service's gateway list through MCP (C-3, C-10).
 
 Added gateways are stored in the database and restored at startup, so they
 survive restarts and image upgrades. Gateways from the configuration file are
-managed by the operator and cannot be removed here. These operations change
-the service, not a node, so a read-only gateway can still be removed.
+managed by the operator and cannot be removed here, but they can be stopped and
+started, which changes no configuration. All of these operations change the
+service, not a node, so a read-only gateway is not refused.
 """
 
 from __future__ import annotations
 
 import logging
 import time
+from datetime import UTC, datetime
 from typing import Any, Protocol
 
 import anyio
@@ -26,9 +28,17 @@ from mesh_node_mcp.gateway.manager import (
 from mesh_node_mcp.gateway.models import ConnectionState, GatewayStatus
 from mesh_node_mcp.safety.diff import FieldChange
 from mesh_node_mcp.safety.risk import Risk
+from mesh_node_mcp.services.access import lookup_status
 from mesh_node_mcp.services.operations import OperationPlan, OperationResult, OperationRunner
 from mesh_node_mcp.storage.database import Database
-from mesh_node_mcp.storage.repositories import delete_gateway, insert_gateway, list_gateways
+from mesh_node_mcp.storage.repositories import (
+    delete_gateway,
+    delete_gateway_stop,
+    insert_gateway,
+    insert_gateway_stop,
+    list_gateway_stops,
+    list_gateways,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +55,12 @@ class GatewayRegistry(Protocol):
 
     def get_status(self, gateway_id: str) -> GatewayStatus: ...
 
+    def mark_stopped(self, gateway_id: str, *, at: datetime) -> None: ...
+
+    async def stop_gateway(self, gateway_id: str) -> bool: ...
+
+    def start_gateway(self, gateway_id: str) -> bool: ...
+
 
 class GatewayAdminService:
     def __init__(
@@ -55,12 +71,20 @@ class GatewayAdminService:
         self._runner = runner
 
     async def restore(self) -> None:
-        """Register the gateways stored by earlier add operations."""
+        """Register the stored gateways and the stops made before this process started."""
         for entry in await self._database.run(list_gateways):
             try:
                 self._registry.add_gateway(_GATEWAY_ADAPTER.validate_python(entry))
             except (GatewayConflictError, ValidationError) as exc:
                 logger.warning("stored gateway %s not restored: %s", entry.get("id"), exc)
+        for gateway_id, stopped_at in (await self._database.run(list_gateway_stops)).items():
+            try:
+                self._registry.mark_stopped(gateway_id, at=datetime.fromtimestamp(stopped_at, UTC))
+            except GatewayNotFoundError:
+                # The gateway is no longer configured; keep the row in case it returns.
+                logger.info("stopped gateway %s does not exist any more", gateway_id)
+            else:
+                logger.info("gateway %s stays stopped", gateway_id)
 
     async def add(
         self,
@@ -151,11 +175,107 @@ class GatewayAdminService:
                 await self._registry.remove_gateway(gateway_id)
             except (GatewayNotFoundError, GatewayNotRemovableError) as exc:
                 raise ToolFailure("gateway_not_found", str(exc)) from None
-            await self._database.run(lambda conn: delete_gateway(conn, gateway_id))
+
+            def forget(conn: Any) -> None:
+                delete_gateway(conn, gateway_id)
+                delete_gateway_stop(conn, gateway_id)
+
+            await self._database.run(forget)
             return None
 
         return await self._runner.run(
             action="gateway_remove",
+            risk=Risk.WRITE,
+            gateway=gateway_id,
+            parameters={"id": gateway_id},
+            principal=principal,
+            confirmation_code=None,
+            plan=plan,
+            apply=apply,
+            check_writable=False,
+        )
+
+    async def stop(self, gateway_id: str, *, principal: str | None) -> OperationResult:
+        async def plan() -> OperationPlan:
+            status = lookup_status(self._registry, gateway_id)
+            if status.stopped_reason is not None:
+                return OperationPlan(
+                    summary=f"gateway '{gateway_id}' is already stopped ({status.stopped_reason})"
+                )
+            return OperationPlan(
+                summary=f"stop connecting to gateway '{gateway_id}' ({status.address})",
+                changes=[
+                    FieldChange(
+                        path=f"gateways.{gateway_id}.connection",
+                        current=status.state,
+                        new=ConnectionState.STOPPED,
+                    )
+                ],
+                warnings=[
+                    "Nothing on the node changes, but the service stops receiving from it "
+                    "until gateway_start, so messages sent meanwhile are missed."
+                ],
+            )
+
+        async def apply(planned: OperationPlan) -> dict[str, Any]:
+            now = int(time.time())
+            await self._database.run(
+                lambda conn: insert_gateway_stop(
+                    conn, gateway_id, stopped_at=now, principal=principal
+                )
+            )
+            try:
+                await self._registry.stop_gateway(gateway_id)
+            except GatewayNotFoundError:
+                await self._database.run(lambda conn: delete_gateway_stop(conn, gateway_id))
+                raise ToolFailure(
+                    "gateway_not_found", f"no gateway with id '{gateway_id}'"
+                ) from None
+            return {"gateway_status": self._registry.get_status(gateway_id).model_dump(mode="json")}
+
+        return await self._runner.run(
+            action="gateway_stop",
+            risk=Risk.WRITE,
+            gateway=gateway_id,
+            parameters={"id": gateway_id},
+            principal=principal,
+            confirmation_code=None,
+            plan=plan,
+            apply=apply,
+            check_writable=False,
+        )
+
+    async def start(
+        self, gateway_id: str, *, wait_seconds: float, principal: str | None
+    ) -> OperationResult:
+        async def plan() -> OperationPlan:
+            status = lookup_status(self._registry, gateway_id)
+            if status.stopped_reason is None:
+                return OperationPlan(summary=f"gateway '{gateway_id}' is not stopped")
+            return OperationPlan(
+                summary=f"connect to gateway '{gateway_id}' ({status.address}) again",
+                changes=[
+                    FieldChange(
+                        path=f"gateways.{gateway_id}.connection",
+                        current=ConnectionState.STOPPED,
+                        new=ConnectionState.CONNECTING,
+                    )
+                ],
+            )
+
+        async def apply(planned: OperationPlan) -> dict[str, Any]:
+            await self._database.run(lambda conn: delete_gateway_stop(conn, gateway_id))
+            try:
+                self._registry.start_gateway(gateway_id)
+            except GatewayNotFoundError:
+                raise ToolFailure(
+                    "gateway_not_found", f"no gateway with id '{gateway_id}'"
+                ) from None
+            status = await self._wait_for_first_attempt(gateway_id, wait_seconds)
+            return {"gateway_status": status.model_dump(mode="json")}
+
+        return await self._runner.run(
+            action="gateway_start",
             risk=Risk.WRITE,
             gateway=gateway_id,
             parameters={"id": gateway_id},

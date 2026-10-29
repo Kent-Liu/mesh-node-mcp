@@ -42,6 +42,8 @@ def test_tools_are_listed_in_stable_order_with_declared_risk() -> None:
         "gateway_list",
         "gateway_add",
         "gateway_remove",
+        "gateway_stop",
+        "gateway_start",
         "node_get_info",
         "node_list",
         "telemetry_get",

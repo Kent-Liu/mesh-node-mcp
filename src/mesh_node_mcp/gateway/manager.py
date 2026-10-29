@@ -8,6 +8,11 @@ because it gives up after a single attempt.
 Gateways from the configuration file exist for the life of the process.
 Dynamic gateways can be added and removed while the manager runs; removing one
 stops its supervisor before its interface and worker are closed.
+
+A gateway's connection can also be stopped without removing it, so a node's
+single TCP slot can be handed back. Whether a dropped connection is retried is
+the gateway's restart policy; a stop is the desired state and is kept by the
+caller across restarts.
 """
 
 from __future__ import annotations
@@ -41,6 +46,7 @@ from mesh_node_mcp.gateway.models import (
     GatewayStatus,
     NodeIdentity,
     ReadOnlyReason,
+    StopReason,
 )
 from mesh_node_mcp.gateway.worker import GatewayWorker, WorkerTimeoutError
 
@@ -50,6 +56,9 @@ logger = logging.getLogger(__name__)
 OPEN_TIMEOUT_SECONDS = 60.0
 IDENTITY_TIMEOUT_SECONDS = 10.0
 CLOSE_TIMEOUT_SECONDS = 10.0
+# How long stop_gateway waits for the supervisor to let go of the connection. A
+# supervisor blocked inside an open call settles once that call returns.
+STOP_TIMEOUT_SECONDS = 15.0
 
 type Backoff = Callable[[int], float]
 
@@ -96,6 +105,13 @@ class _Gateway:
     last_error: str | None = None
     next_retry_at: datetime | None = None
     lost: asyncio.Event = field(default_factory=asyncio.Event)
+    # stop is set while the gateway must stay disconnected, resume releases the
+    # supervisor again, and parked tells a caller the connection is let go.
+    stop: asyncio.Event = field(default_factory=asyncio.Event)
+    resume: asyncio.Event = field(default_factory=asyncio.Event)
+    parked: asyncio.Event = field(default_factory=asyncio.Event)
+    stopped_at: datetime | None = None
+    stop_reason: StopReason | None = None
     # Set from the event loop, read on the worker thread after an open completes.
     removed: bool = False
     scope: anyio.CancelScope | None = None
@@ -186,6 +202,56 @@ class GatewayManager:
     def list_status(self) -> list[GatewayStatus]:
         return [self._status(gateway) for gateway in self._gateways.values()]
 
+    def mark_stopped(self, gateway_id: str, *, at: datetime) -> None:
+        """Restore a stop made before this process started; call before run()."""
+        self._request_stop(self._lookup(gateway_id), reason=StopReason.MANUAL, at=at)
+
+    async def stop_gateway(self, gateway_id: str) -> bool:
+        """Close the connection and keep it closed. False if already stopped.
+
+        Returns once the supervisor has let the connection go, or after
+        STOP_TIMEOUT_SECONDS if it is still blocked inside the SDK.
+        """
+        gateway = self._lookup(gateway_id)
+        if gateway.stop_reason is not None:
+            return False
+        self._request_stop(gateway, reason=StopReason.MANUAL)
+        with anyio.move_on_after(STOP_TIMEOUT_SECONDS):
+            await gateway.parked.wait()
+        if not gateway.parked.is_set():
+            logger.warning(
+                "gateway %s has not let go of its connection yet; it will stop as soon as "
+                "the call it is blocked in returns",
+                gateway_id,
+            )
+        return True
+
+    def start_gateway(self, gateway_id: str) -> bool:
+        """Let a stopped gateway connect again. False if it was not stopped."""
+        gateway = self._lookup(gateway_id)
+        if gateway.stop_reason is None:
+            return False
+        # The error that led here has been reported as the stop reason; clear it
+        # now so that a caller watching the status sees the new attempt's result.
+        gateway.last_error = None
+        gateway.resume.set()
+        return True
+
+    def _request_stop(
+        self, gateway: _Gateway, *, reason: StopReason, at: datetime | None = None
+    ) -> None:
+        gateway.stopped_at = at or datetime.now(UTC)
+        gateway.stop_reason = reason
+        gateway.resume = asyncio.Event()
+        gateway.parked = asyncio.Event()
+        gateway.stop.set()
+
+    def _lookup(self, gateway_id: str) -> _Gateway:
+        gateway = self._gateways.get(gateway_id)
+        if gateway is None:
+            raise GatewayNotFoundError(gateway_id)
+        return gateway
+
     async def call[T](
         self,
         gateway_id: str,
@@ -235,9 +301,17 @@ class GatewayManager:
         gateway_id = gateway.endpoint.id
         attempt = 0
         while True:
+            if gateway.stop.is_set():
+                await self._park(gateway)
+                attempt = 0
+                continue
             gateway.state = ConnectionState.CONNECTING
             gateway.next_retry_at = None
             error = await self._connect(gateway)
+            if gateway.stop.is_set():
+                # Stopped while the interface was being opened; let it go again.
+                await self._close(gateway)
+                continue
             if error is None:
                 attempt = 0
                 logger.info(
@@ -247,7 +321,10 @@ class GatewayManager:
                     gateway.identity.long_name if gateway.identity else "?",
                     gateway.identity.firmware_version if gateway.identity else "?",
                 )
-                await gateway.lost.wait()
+                await _wait_for_either(gateway.lost, gateway.stop)
+                if gateway.stop.is_set():
+                    await self._close(gateway)
+                    continue
                 logger.warning("gateway %s lost its connection", gateway_id)
                 gateway.last_error = "connection lost"
                 await self._close(gateway)
@@ -255,11 +332,27 @@ class GatewayManager:
                 gateway.last_error = error
                 logger.warning("gateway %s: %s", gateway_id, error)
 
+            if gateway.endpoint.restart == "no":
+                self._request_stop(gateway, reason=StopReason.POLICY)
+                continue
+
             gateway.state = ConnectionState.DISCONNECTED
             delay = self._backoff(attempt)
             attempt += 1
             gateway.next_retry_at = datetime.now(UTC) + timedelta(seconds=delay)
-            await anyio.sleep(delay)
+            await _sleep_unless(gateway.stop, delay)
+
+    async def _park(self, gateway: _Gateway) -> None:
+        """Hold a gateway disconnected until it is started again."""
+        gateway.state = ConnectionState.STOPPED
+        gateway.next_retry_at = None
+        gateway.parked.set()
+        logger.info("gateway %s is stopped (%s)", gateway.endpoint.id, gateway.stop_reason)
+        await gateway.resume.wait()
+        gateway.stop = asyncio.Event()
+        gateway.stopped_at = None
+        gateway.stop_reason = None
+        logger.info("gateway %s is starting again", gateway.endpoint.id)
 
     async def _connect(self, gateway: _Gateway) -> str | None:
         """Open the interface; return an error message on failure."""
@@ -365,6 +458,9 @@ class GatewayManager:
             address=address,
             source="config" if gateway.source == "config" else "dynamic",
             state=gateway.state,
+            restart=endpoint.restart,
+            stopped_since=gateway.stopped_at,
+            stopped_reason=gateway.stop_reason,
             read_only=bool(reasons := self._read_only_reasons(gateway)),
             read_only_reasons=reasons,
             node=gateway.identity,
@@ -392,6 +488,22 @@ def _address_key(endpoint: GatewayEndpoint) -> tuple[str, str]:
     if isinstance(endpoint, SerialGatewayConfig):
         return ("serial", endpoint.device)
     return ("tcp", f"{endpoint.host.lower()}:{endpoint.port}")
+
+
+async def _wait_for_either(first: asyncio.Event, second: asyncio.Event) -> None:
+    async def wait(event: asyncio.Event, scope: anyio.CancelScope) -> None:
+        await event.wait()
+        scope.cancel()
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(wait, first, tg.cancel_scope)
+        tg.start_soon(wait, second, tg.cancel_scope)
+
+
+async def _sleep_unless(event: asyncio.Event, delay: float) -> None:
+    """Wait out the delay, returning as soon as the event is set."""
+    with anyio.move_on_after(delay):
+        await event.wait()
 
 
 def _is_connected(interface: MeshInterfaceLike) -> bool:

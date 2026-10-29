@@ -78,4 +78,19 @@ CREATE TABLE config_backups (
 CREATE INDEX config_backups_by_node ON config_backups (node_num, created_at);
 """
 
-MIGRATIONS: tuple[str, ...] = (_V1, _V2, _V3)
+_V4 = """
+ALTER TABLE gateways ADD COLUMN restart TEXT NOT NULL DEFAULT 'unless-stopped';
+
+-- A row means the gateway was stopped through MCP and stays down until it is
+-- started again, including after a service restart. Gateways from the
+-- configuration file have no row in `gateways`, so this state needs its own
+-- table. A gateway left down by the 'no' restart policy is not stored: the
+-- policy says to connect once per service start.
+CREATE TABLE gateway_stops (
+    gateway_id  TEXT    PRIMARY KEY,
+    stopped_at  INTEGER NOT NULL,
+    principal   TEXT
+);
+"""
+
+MIGRATIONS: tuple[str, ...] = (_V1, _V2, _V3, _V4)

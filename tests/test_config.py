@@ -127,3 +127,32 @@ def test_shared_tcp_address(tmp_path: Path) -> None:
     )
     with pytest.raises(ConfigError, match=r"node\.local:4403"):
         load_config(write(tmp_path, content))
+
+
+RESTART_POLICIES = """
+auth:
+  tokens:
+    - name: agent
+      value_env: TEST_TOKEN
+gateways:
+  - id: default-gw
+    transport: tcp
+    host: 192.0.2.10
+  - id: once-gw
+    transport: serial
+    device: /dev/ttyUSB0
+    restart: no
+"""
+
+
+def test_restart_policy_defaults_and_values(tmp_path: Path) -> None:
+    config = load_config(write(tmp_path, RESTART_POLICIES))
+    assert config.gateways[0].restart == "unless-stopped"
+    # YAML reads the bare `no` of `restart: no` as the boolean False.
+    assert config.gateways[1].restart == "no"
+
+
+def test_unknown_restart_policy_is_reported(tmp_path: Path) -> None:
+    content = RESTART_POLICIES.replace("restart: no", "restart: always")
+    with pytest.raises(ConfigError, match="restart"):
+        load_config(write(tmp_path, content))

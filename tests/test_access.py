@@ -44,3 +44,13 @@ def test_errors_become_tool_failures(caller: DirectCaller, code: str, fragment: 
     assert info.value.code == code
     assert fragment in str(info.value)
     assert info.value.hint
+
+
+def test_stopped_gateway_is_not_described_as_reconnecting() -> None:
+    caller = DirectCaller({}, GatewayNotConnectedError("gw", ConnectionState.STOPPED, None))
+    with pytest.raises(ToolFailure) as info:
+        run_call(caller)
+    # Telling an agent to wait for an automatic reconnect would make it wait forever.
+    hint = info.value.hint or ""
+    assert "gateway_start" in hint
+    assert "reconnects automatically" not in hint

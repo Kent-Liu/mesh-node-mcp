@@ -9,10 +9,18 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    SecretStr,
+    ValidationError,
+    model_validator,
+)
 
 DEFAULT_CONFIG_PATH = Path("/config/config.yaml")
 CONFIG_PATH_ENV = "MESH_NODE_MCP_CONFIG"
@@ -52,12 +60,27 @@ class AuthConfig(_Model):
         return self
 
 
+def _restart_policy(value: Any) -> Any:
+    """Accept the boolean YAML makes of a bare `no`, which is how operators write it."""
+    return "no" if value is False else value
+
+
+# Modelled on Docker's restart policies. `unless-stopped` reconnects after an
+# unplanned drop and stays down after a manual stop; `no` connects once when the
+# service starts and stays down after any drop. The policy is declarative: no
+# tool changes it at runtime, only the desired state (gateway_stop/start).
+RestartPolicy = Annotated[Literal["unless-stopped", "no"], BeforeValidator(_restart_policy)]
+
+DEFAULT_RESTART_POLICY: RestartPolicy = "unless-stopped"
+
+
 class TcpGatewayConfig(_Model):
     id: str = Field(pattern=GATEWAY_ID_PATTERN)
     transport: Literal["tcp"]
     host: str = Field(min_length=1)
     port: int = Field(default=4403, ge=1, le=65535)
     read_only: bool = False
+    restart: RestartPolicy = DEFAULT_RESTART_POLICY
 
 
 class SerialGatewayConfig(_Model):
@@ -65,6 +88,7 @@ class SerialGatewayConfig(_Model):
     transport: Literal["serial"]
     device: str = Field(min_length=1)
     read_only: bool = False
+    restart: RestartPolicy = DEFAULT_RESTART_POLICY
 
 
 GatewayConfig = Annotated[TcpGatewayConfig | SerialGatewayConfig, Field(discriminator="transport")]

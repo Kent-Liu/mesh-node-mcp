@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 from mcp.server.mcpserver import Context
 from pydantic import BaseModel, Field
 
-from mesh_node_mcp.config import GATEWAY_ID_PATTERN
+from mesh_node_mcp.config import DEFAULT_RESTART_POLICY, GATEWAY_ID_PATTERN, RestartPolicy
 from mesh_node_mcp.gateway.firmware import MIN_SUPPORTED_FIRMWARE, format_version
 from mesh_node_mcp.gateway.models import GatewayStatus
 from mesh_node_mcp.mcp.tools.common import (
@@ -38,6 +38,10 @@ why: `global` (service-wide setting), `gateway_config` (set for this gateway),
 `firmware_unsupported` (firmware older than {format_version(MIN_SUPPORTED_FIRMWARE)})
 or `firmware_unknown`. Read-only gateways accept query tools only.
 
+State `stopped` means the service is not connecting: `stopped_reason` is
+`manual` after gateway_stop or `policy` when the connection dropped and
+`restart` is `no`. Nothing was received from the node since `stopped_since`.
+
 Risk: read-only. Does not transmit on the mesh.
 """
 
@@ -63,6 +67,24 @@ and stored messages from this gateway are kept.
 Risk: write. Changes the service's gateway list; recorded in the audit log.
 """
 
+GATEWAY_STOP_DESCRIPTION = """\
+Close a gateway's connection and keep it closed, freeing the node for a phone
+app or another tool: a node serves one TCP client at a time. Nothing on the
+node changes and the gateway stays in the list, so this also works for
+gateways defined in the configuration file. The stop lasts until gateway_start,
+including across service restarts.
+
+Risk: write. The service stops receiving from this node; recorded in the audit log.
+"""
+
+GATEWAY_START_DESCRIPTION = """\
+Connect to a gateway that was stopped, whether by gateway_stop or by its
+`restart: no` policy. The call waits for the connection attempt, up to
+`wait_seconds`, and returns the gateway's status in `detail`.
+
+Risk: write. Takes the node's TCP client slot; recorded in the audit log.
+"""
+
 GATEWAY_LIST = ToolSpec(
     name="gateway_list",
     title="List gateways",
@@ -84,7 +106,21 @@ GATEWAY_REMOVE = ToolSpec(
     risk=Risk.WRITE,
 )
 
-SPECS = (GATEWAY_LIST, GATEWAY_ADD, GATEWAY_REMOVE)
+GATEWAY_STOP = ToolSpec(
+    name="gateway_stop",
+    title="Stop gateway",
+    description=GATEWAY_STOP_DESCRIPTION,
+    risk=Risk.WRITE,
+)
+
+GATEWAY_START = ToolSpec(
+    name="gateway_start",
+    title="Start gateway",
+    description=GATEWAY_START_DESCRIPTION,
+    risk=Risk.WRITE,
+)
+
+SPECS = (GATEWAY_LIST, GATEWAY_ADD, GATEWAY_REMOVE, GATEWAY_STOP, GATEWAY_START)
 
 
 def register(
@@ -108,6 +144,15 @@ def register(
         port: Annotated[int | None, Field(ge=1, le=65535, description="TCP: port")] = None,
         device: Annotated[str | None, Field(description="Serial: device path")] = None,
         read_only: Annotated[bool, Field(description="Allow query tools only")] = False,
+        restart: Annotated[
+            RestartPolicy,
+            Field(
+                description=(
+                    "unless-stopped: reconnect after an unplanned drop; "
+                    "no: connect once per service start and stay down after a drop"
+                )
+            ),
+        ] = DEFAULT_RESTART_POLICY,
         wait_seconds: Annotated[
             int, Field(ge=0, le=90, description="How long to wait for the first connection")
         ] = 60,
@@ -119,6 +164,7 @@ def register(
             "port": port,
             "device": device,
             "read_only": read_only,
+            "restart": restart,
         }
         with reported_failures():
             return await admin_service.add(
@@ -129,3 +175,21 @@ def register(
     async def gateway_remove(gateway: GatewayArg, ctx: Context) -> OperationResult:
         with reported_failures():
             return await admin_service.remove(gateway, principal=principal_of(ctx))
+
+    @tools.tool(GATEWAY_STOP)
+    async def gateway_stop(gateway: GatewayArg, ctx: Context) -> OperationResult:
+        with reported_failures():
+            return await admin_service.stop(gateway, principal=principal_of(ctx))
+
+    @tools.tool(GATEWAY_START)
+    async def gateway_start(
+        gateway: GatewayArg,
+        ctx: Context,
+        wait_seconds: Annotated[
+            int, Field(ge=0, le=90, description="How long to wait for the connection")
+        ] = 60,
+    ) -> OperationResult:
+        with reported_failures():
+            return await admin_service.start(
+                gateway, wait_seconds=wait_seconds, principal=principal_of(ctx)
+            )

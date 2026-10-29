@@ -14,13 +14,17 @@ from mesh_node_mcp.gateway.manager import (
     GatewayNotFoundError,
     GatewayNotRemovableError,
 )
-from mesh_node_mcp.gateway.models import ConnectionState
+from mesh_node_mcp.gateway.models import ConnectionState, StopReason
 from mesh_node_mcp.safety.confirmation import ConfirmationStore
 from mesh_node_mcp.services.audit import AuditLog
 from mesh_node_mcp.services.gateway_admin import GatewayAdminService
 from mesh_node_mcp.services.operations import OperationRunner, OperationStatus
 from mesh_node_mcp.storage.database import IN_MEMORY, Database
-from mesh_node_mcp.storage.repositories import list_gateways, recent_audit
+from mesh_node_mcp.storage.repositories import (
+    list_gateway_stops,
+    list_gateways,
+    recent_audit,
+)
 from tests.fakes import FakeFactory, FakeInterface, minimal_config
 
 CONFIG_GATEWAY = {"id": "fixed", "transport": "tcp", "host": "192.0.2.10"}
@@ -59,6 +63,9 @@ class Setup:
     def stored(self) -> list[dict[str, Any]]:
         return self.database.run_sync(list_gateways)
 
+    def stops(self) -> list[str]:
+        return sorted(self.database.run_sync(list_gateway_stops))
+
 
 TCP_ENTRY = {"id": "field-1", "transport": "tcp", "host": "192.0.2.20", "read_only": False}
 
@@ -75,7 +82,7 @@ def test_add_connects_persists_and_reports_status() -> None:
         assert s.manager.get_status("field-1").node.id == "!00005555"  # type: ignore[union-attr]
 
     s.run(body)
-    assert s.stored() == [{**TCP_ENTRY, "port": 4403}]
+    assert s.stored() == [{**TCP_ENTRY, "port": 4403, "restart": "unless-stopped"}]
     assert s.database.run_sync(recent_audit)[0]["action"] == "gateway_add"
 
 
@@ -212,3 +219,80 @@ def test_manager_rejects_duplicates() -> None:
         manager.add_gateway(TcpGatewayConfig(id="fixed", transport="tcp", host="192.0.2.99"))
     with pytest.raises(GatewayConflictError, match="already used by gateway 'fixed'"):
         manager.add_gateway(TcpGatewayConfig(id="x", transport="tcp", host="192.0.2.10"))
+
+
+def test_stop_persists_the_state_and_start_clears_it() -> None:
+    s = Setup(FakeFactory(outcomes={"fixed": [FakeInterface(), FakeInterface()]}))
+
+    async def body(s: Setup) -> None:
+        await wait_until(lambda: s.manager.get_status("fixed").state is ConnectionState.CONNECTED)
+        result = await s.service.stop("fixed", principal="desktop")
+        assert result.status is OperationStatus.APPLIED
+        assert s.stops() == ["fixed"]
+        status = result.detail["gateway_status"]  # type: ignore[index]
+        assert status["state"] == "stopped" and status["stopped_reason"] == "manual"
+
+        # Stopping again changes nothing and is not audited a second time.
+        again = await s.service.stop("fixed", principal="desktop")
+        assert again.status is OperationStatus.NO_CHANGE
+
+        started = await s.service.start("fixed", wait_seconds=3, principal="desktop")
+        assert started.status is OperationStatus.APPLIED
+        assert started.detail["gateway_status"]["state"] == "connected"  # type: ignore[index]
+        assert s.stops() == []
+        assert (await s.service.start("fixed", wait_seconds=0, principal=None)).status is (
+            OperationStatus.NO_CHANGE
+        )
+
+    s.run(body)
+    actions = [row["action"] for row in s.database.run_sync(recent_audit)]
+    assert actions.count("gateway_stop") == 1
+    assert actions.count("gateway_start") == 1
+
+
+def test_a_stop_survives_a_restart_and_keeps_the_node_free() -> None:
+    database = Database(IN_MEMORY)
+    database.open()
+    first = Setup(FakeFactory(outcomes={"fixed": [FakeInterface()]}), database=database)
+
+    async def stop(s: Setup) -> None:
+        await wait_until(lambda: s.manager.get_status("fixed").state is ConnectionState.CONNECTED)
+        await s.service.stop("fixed", principal=None)
+
+    first.run(stop)
+
+    second = Setup(database=database)
+    anyio.run(second.service.restore)
+
+    async def body(s: Setup) -> None:
+        await anyio.sleep(0.1)
+        status = s.manager.get_status("fixed")
+        assert status.state is ConnectionState.STOPPED
+        assert status.stopped_reason is StopReason.MANUAL
+        assert s.factory.calls == {}
+
+    second.run(body)
+
+
+def test_removing_a_gateway_forgets_its_stop() -> None:
+    s = Setup()
+
+    async def body(s: Setup) -> None:
+        await s.service.add(dict(TCP_ENTRY), wait_seconds=0, principal=None)
+        await s.service.stop("field-1", principal=None)
+        assert s.stops() == ["field-1"]
+        await s.service.remove("field-1", principal=None)
+        assert s.stops() == []
+
+    s.run(body)
+
+
+def test_stopping_an_unknown_gateway_is_reported() -> None:
+    s = Setup()
+
+    async def body(s: Setup) -> None:
+        with pytest.raises(ToolFailure) as info:
+            await s.service.stop("nope", principal=None)
+        assert info.value.code == "gateway_not_found"
+
+    s.run(body)

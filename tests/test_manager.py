@@ -1,4 +1,5 @@
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from typing import Any
 
 import anyio
@@ -7,7 +8,7 @@ import pytest
 from mesh_node_mcp.config import AppConfig, TcpGatewayConfig
 from mesh_node_mcp.gateway.connection import GatewayConnectError
 from mesh_node_mcp.gateway.manager import GatewayManager, GatewayNotFoundError
-from mesh_node_mcp.gateway.models import ConnectionState, ReadOnlyReason
+from mesh_node_mcp.gateway.models import ConnectionState, ReadOnlyReason, StopReason
 from tests.fakes import FakeFactory, FakeInterface
 
 
@@ -292,6 +293,125 @@ def test_call_timeout_triggers_reconnect() -> None:
         run_manager(manager, body)
     finally:
         release.set()
+
+
+def test_stop_closes_the_connection_and_start_reconnects() -> None:
+    first, second = FakeInterface(node_num=0x1111), FakeInterface(node_num=0x1111)
+    factory = FakeFactory(outcomes={"tcp-gw": [first, second]})
+    config = make_config(gateways=[{"id": "tcp-gw", "transport": "tcp", "host": "192.0.2.10"}])
+    manager = GatewayManager(config, interface_factory=factory, backoff=lambda a: 0.01)
+
+    async def body(m: GatewayManager) -> None:
+        await wait_until(lambda: state_of(m, "tcp-gw") == ConnectionState.CONNECTED)
+        assert await m.stop_gateway("tcp-gw") is True
+        status = m.get_status("tcp-gw")
+        assert status.state == ConnectionState.STOPPED
+        assert status.stopped_reason is StopReason.MANUAL
+        assert status.stopped_since is not None
+        assert first.closed
+        # Stopped means stopped: nothing reconnects on its own.
+        await anyio.sleep(0.1)
+        assert factory.calls["tcp-gw"] == 1
+        assert await m.stop_gateway("tcp-gw") is False
+
+        assert m.start_gateway("tcp-gw") is True
+        await wait_until(lambda: state_of(m, "tcp-gw") == ConnectionState.CONNECTED)
+        assert factory.calls["tcp-gw"] == 2
+        assert m.get_status("tcp-gw").stopped_reason is None
+        assert m.start_gateway("tcp-gw") is False
+
+    run_manager(manager, body)
+
+
+def test_stop_takes_effect_while_waiting_to_retry() -> None:
+    factory = FakeFactory(outcomes={"tcp-gw": [GatewayConnectError("cannot reach host")]})
+    config = make_config(gateways=[{"id": "tcp-gw", "transport": "tcp", "host": "192.0.2.10"}])
+    manager = GatewayManager(config, interface_factory=factory, backoff=lambda a: 30)
+
+    async def body(m: GatewayManager) -> None:
+        await wait_until(lambda: m.get_status("tcp-gw").next_retry_at is not None)
+        with anyio.fail_after(1):
+            await m.stop_gateway("tcp-gw")
+        status = m.get_status("tcp-gw")
+        assert status.state == ConnectionState.STOPPED
+        assert status.next_retry_at is None
+
+    run_manager(manager, body)
+
+
+def test_restore_of_a_stop_prevents_the_first_connection() -> None:
+    factory = FakeFactory()
+    config = make_config(gateways=[{"id": "tcp-gw", "transport": "tcp", "host": "192.0.2.10"}])
+    manager = GatewayManager(config, interface_factory=factory, backoff=lambda a: 0.01)
+    stopped_at = datetime(2026, 10, 1, tzinfo=UTC)
+    manager.mark_stopped("tcp-gw", at=stopped_at)
+
+    async def body(m: GatewayManager) -> None:
+        await wait_until(lambda: state_of(m, "tcp-gw") == ConnectionState.STOPPED)
+        assert m.get_status("tcp-gw").stopped_since == stopped_at
+        await anyio.sleep(0.05)
+        assert factory.calls.get("tcp-gw") is None
+        m.start_gateway("tcp-gw")
+        await wait_until(lambda: state_of(m, "tcp-gw") == ConnectionState.CONNECTED)
+
+    run_manager(manager, body)
+
+
+def test_restart_policy_no_stays_down_after_a_drop() -> None:
+    first = FakeInterface(node_num=0x1111)
+    factory = FakeFactory(outcomes={"tcp-gw": [first, FakeInterface(node_num=0x1111)]})
+    config = make_config(
+        gateways=[{"id": "tcp-gw", "transport": "tcp", "host": "192.0.2.10", "restart": "no"}]
+    )
+    manager = GatewayManager(config, interface_factory=factory, backoff=lambda a: 0.01)
+
+    async def body(m: GatewayManager) -> None:
+        await wait_until(lambda: state_of(m, "tcp-gw") == ConnectionState.CONNECTED)
+        first.drop()
+        await wait_until(lambda: state_of(m, "tcp-gw") == ConnectionState.STOPPED)
+        status = m.get_status("tcp-gw")
+        assert status.restart == "no"
+        assert status.stopped_reason is StopReason.POLICY
+        assert status.last_error == "connection lost"
+        await anyio.sleep(0.1)
+        assert factory.calls["tcp-gw"] == 1
+        # A manual start overrides the policy until the next drop.
+        m.start_gateway("tcp-gw")
+        await wait_until(lambda: state_of(m, "tcp-gw") == ConnectionState.CONNECTED)
+
+    run_manager(manager, body)
+
+
+def test_restart_policy_no_stays_down_after_a_failed_attempt() -> None:
+    factory = FakeFactory(outcomes={"tcp-gw": [GatewayConnectError("cannot reach host")]})
+    config = make_config(
+        gateways=[{"id": "tcp-gw", "transport": "tcp", "host": "192.0.2.10", "restart": "no"}]
+    )
+    manager = GatewayManager(config, interface_factory=factory, backoff=lambda a: 0.01)
+
+    async def body(m: GatewayManager) -> None:
+        await wait_until(lambda: state_of(m, "tcp-gw") == ConnectionState.STOPPED)
+        assert m.get_status("tcp-gw").last_error == "cannot reach host"
+        await anyio.sleep(0.05)
+        assert factory.calls["tcp-gw"] == 1
+
+    run_manager(manager, body)
+
+
+def test_stopped_gateway_can_still_be_removed() -> None:
+    factory = FakeFactory(outcomes={"late": [FakeInterface(node_num=0x3333)]})
+    manager = GatewayManager(make_config(gateways=[]), interface_factory=factory)
+
+    async def body(m: GatewayManager) -> None:
+        m.add_gateway(TcpGatewayConfig(id="late", transport="tcp", host="192.0.2.40"))
+        await wait_until(lambda: state_of(m, "late") == ConnectionState.CONNECTED)
+        await m.stop_gateway("late")
+        with anyio.fail_after(2):
+            await m.remove_gateway("late")
+        with pytest.raises(GatewayNotFoundError):
+            m.get_status("late")
+
+    run_manager(manager, body)
 
 
 def test_manager_without_configured_gateways_supervises_added_ones() -> None:

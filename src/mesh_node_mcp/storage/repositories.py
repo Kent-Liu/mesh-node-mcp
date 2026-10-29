@@ -171,8 +171,9 @@ def insert_gateway(
 ) -> None:
     conn.execute(
         """
-        INSERT INTO gateways (id, transport, host, port, device, read_only, created_at, principal)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO gateways (
+            id, transport, host, port, device, read_only, restart, created_at, principal
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             row["id"],
@@ -181,6 +182,7 @@ def insert_gateway(
             row.get("port"),
             row.get("device"),
             int(bool(row.get("read_only", False))),
+            row.get("restart") or "unless-stopped",
             created_at,
             principal,
         ),
@@ -194,7 +196,8 @@ def delete_gateway(conn: sqlite3.Connection, gateway_id: str) -> bool:
 def list_gateways(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     """Stored gateways in the shape of the configuration file's gateway entries."""
     rows = conn.execute(
-        "SELECT id, transport, host, port, device, read_only FROM gateways ORDER BY created_at, id"
+        "SELECT id, transport, host, port, device, read_only, restart FROM gateways "
+        "ORDER BY created_at, id"
     ).fetchall()
     result = []
     for row in rows:
@@ -202,6 +205,7 @@ def list_gateways(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             "id": row["id"],
             "transport": row["transport"],
             "read_only": bool(row["read_only"]),
+            "restart": row["restart"],
         }
         if row["transport"] == "tcp":
             entry.update(host=row["host"], port=row["port"])
@@ -209,6 +213,27 @@ def list_gateways(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             entry["device"] = row["device"]
         result.append(entry)
     return result
+
+
+def insert_gateway_stop(
+    conn: sqlite3.Connection, gateway_id: str, *, stopped_at: int, principal: str | None
+) -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO gateway_stops (gateway_id, stopped_at, principal) VALUES (?, ?, ?)",
+        (gateway_id, stopped_at, principal),
+    )
+
+
+def delete_gateway_stop(conn: sqlite3.Connection, gateway_id: str) -> bool:
+    return (
+        conn.execute("DELETE FROM gateway_stops WHERE gateway_id = ?", (gateway_id,)).rowcount > 0
+    )
+
+
+def list_gateway_stops(conn: sqlite3.Connection) -> dict[str, int]:
+    """Gateway ids stopped through MCP, with the time they were stopped."""
+    rows = conn.execute("SELECT gateway_id, stopped_at FROM gateway_stops").fetchall()
+    return {row["gateway_id"]: int(row["stopped_at"]) for row in rows}
 
 
 @dataclass(frozen=True, slots=True)
