@@ -253,8 +253,8 @@ SQLite 資料庫位於 `/data/mesh-node-mcp.db`（WAL 模式）。服務共用�
 | `gateways` | 透過 MCP 動態新增的閘道節點（C-3），欄位與設定檔的閘道節點項目相同 |
 | `gateway_stops` | 手動停止的閘道節點（C-10），有資料列即表示停止 |
 | `config_backups` | 節點設定快照（S-4），含私鑰、Wi-Fi 密碼、channel 與 MQTT 金鑰 |
-| `watch_list` | 各閘道節點的關注名單（W-1） |
-| `node_samples` | 關注節點的封包樣本（W-2），依保留天數定期清除 |
+| `watch_list` | 各閘道節點的監看名單（W-1） |
+| `node_samples` | 監看節點的封包樣本（W-2），依保留天數定期清除 |
 | `favorite_snapshots` | 遠端節點最愛清單影子資料（F-35） |
 
 ### 6-1 訊息
@@ -281,18 +281,20 @@ SQLite 資料庫位於 `/data/mesh-node-mcp.db`（WAL 模式）。服務共用�
 - 操作者為通過驗證的 token 名稱，由認證 middleware 寫入 ASGI scope，工具透過 request context 取得。
 - 稽核紀錄的參數不包含訊息內容，只記錄長度。
 
-### 6-4 關注名單與歷史樣本（W-1～W-6）
+### 6-4 監看名單與歷史樣本（W-1～W-6）
 
-查詢類工具只回報節點目前的狀態，position、telemetry、nodeinfo 等封包在更新 SDK 的 NodeDB 副本後即丟棄。關注名單指定少數節點，將這些封包保存下來供趨勢查詢。
+查詢類工具只回報節點目前的狀態，position、telemetry、nodeinfo 等封包在更新 SDK 的 NodeDB 副本後即丟棄。監看名單指定少數節點，將這些封包保存下來供趨勢查詢。
 
 - 擷取方式比照訊息（6-1）：`SampleRecorder` 註冊為 EventBridge listener，訂閱 `meshtastic.receive` 之下的 `position`、`user`、`telemetry`、`routing`、`traceroute`、`neighborinfo`，經記憶體佇列寫入資料庫。名單在記憶體保留一份（閘道節點 id、node num）的集合，因為 listener 在事件迴圈上執行，不可存取資料庫；新增與移除時同步更新。
+- 閘道節點自身的 telemetry 會以封包形式送達 client，因此把閘道節點本身加入監看名單收得到樣本，`variant` 為 `device` 與 `local_stats`。這類樣本抵達時不會更新 SDK NodeDB 中該節點的 `last_heard`，因此不能以 `last_heard` 判斷閘道節點自身是否仍在產生樣本。
 - 樣本時間採服務收到事件的時間，理由與訊息相同（節點時鐘可能落後或未校時）。
 - 保存每一個封包，不做間隔壓縮；節點在 client 重新連線時會重送暫存的封包，以（閘道節點、node num、類型、封包 id）的唯一索引去除重複。
 - 每筆樣本記錄封包的接收資訊：SNR、RSSI、跳數（`hop_start` 減 `hop_limit`）、channel 與是否經由 MQTT；內容本身以 JSON 存於 `payload`，欄位名為 snake_case。
 - 以 JSON 而非一欄一個欄位保存，是為了讓 telemetry 結構隨韌體演進時不需要資料遷移（W-5）：新增的感測器欄位會自動一起保存，某項指標在 telemetry 類別之間搬移後，以欄位名查詢的結果仍然連續。`kind` 記錄封包類型，`variant` 記錄 telemetry 的類別（`device`、`environment`、`power`、`air_quality`、`local_stats` 等），查詢時 `variant` 只用於篩選，不決定欄位位置。
-- 保留天數為 `storage.watch_retention_days`（預設 90），與訊息共用同一個定期清除迴圈。體積估算：一顆節點每 15 分鐘一次 position、每 30 分鐘一次 telemetry，約為每天 150 列、90 天 3 至 4 MB；每分鐘都有封包的節點 90 天約 30 MB。
+- 保留天數為 `storage.watch_retention_days`（預設 90），與訊息共用同一個定期清除迴圈。體積估算：一顆節點每 15 分鐘一次 position、每 30 分鐘一次 telemetry，約為每天 150 列、90 天 3 至 4 MB；每分鐘都有封包的節點 90 天約 30 MB。閘道節點自身屬於後者，實測其 device telemetry 每分鐘一次、約每天 1600 列；間隔取決於節點自身的 telemetry 設定，不是固定值。
+- 磁碟成本以寫入量而非體積為主：每筆樣本各自 commit，SQLite 為資料表與每個索引寫入完整頁面，因此一列 200 位元組的資料實際付出數十 KB 的寫入。保留天數只限制檔案大小、不減少寫入量，在以 SD 卡開機的裝置上，控制名單長度才是有效的手段。
 - 查詢工具 `watch_history` 有兩種模式：指定欄位時回傳時間序列與統計摘要（最小、最大、平均、首末值與變化量），序列會依查詢範圍分桶，點數有上限；未指定欄位時回傳原始樣本，筆數同樣有上限，避免大量資料灌入 Agent。
-- 關注名單項目屬於閘道節點，移除閘道節點時一併刪除；已保存的樣本保留至過期，不隨之刪除（與訊息的處理方式一致）。
+- 監看名單項目屬於閘道節點，移除閘道節點時一併刪除；已保存的樣本保留至過期，不隨之刪除（與訊息的處理方式一致）。
 
 ## 7. 設定檔
 
@@ -414,7 +416,7 @@ logging:
 │   │   ├── gateway_admin.py     # 新增、移除並保存動態閘道節點
 │   │   ├── nodes.py
 │   │   ├── messages.py
-│   │   ├── watch.py              # 關注名單、樣本擷取與歷史查詢
+│   │   ├── watch.py              # 監看名單、樣本擷取與歷史查詢
 │   │   ├── node_config.py       # 讀取與匯出設定
 │   │   ├── node_settings.py     # owner、config 區段、固定座標、最愛與忽略
 │   │   ├── security_keys.py     # 重新產生與設定金鑰對
@@ -492,4 +494,3 @@ logging:
 | 容器內無 udev 時，`pyserial` 能否取得 USB VID/PID；`compose.serial-detect.yaml` 在 Linux 上的熱插拔行為 | DSC-1 |
 | OrbStack 轉接的 USB 序列埠在容器內的裝置路徑 | 部署文件 |
 | meshtasticd 模擬器映像檔能否用於 CI | 整合測試 |
-| 閘道節點自身的 telemetry 是否會以封包形式送給直連的 client（決定把閘道節點本身加入關注名單是否收得到樣本） | 6-4 |

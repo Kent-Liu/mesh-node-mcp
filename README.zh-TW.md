@@ -11,7 +11,7 @@ USB 序列埠與一個或多個節點維持長連線，讓任何支援 MCP 的 A
 
 - 單一服務可同時連接多個直連節點（閘道節點），各自擁有指令佇列並自動重連
 - 查詢類工具使用節點已送來的狀態回答，不在 mesh 上發送封包
-- 關注名單保存指定節點送來的資料，可查詢數週的趨勢
+- 監看名單保存指定節點送來的資料，可查詢數週的趨勢
 - 可停止單一閘道節點的連線，把節點僅有的 TCP 連線名額交還，不必停掉整個服務
 - 寫入前列出「目前值 → 新值」差異；高風險變更需要一次性確認碼
 - 唯讀模式、停用個別工具、mesh 發送速率限制與稽核紀錄
@@ -97,8 +97,8 @@ TLS 的反向代理連線，不要把 8080 port 直接開放到網際網路。
 | `message_list` | read | 收到與送出的訊息 |
 | `watch_add` | write | 保存某個節點送來的資料，供趨勢查詢 |
 | `watch_remove` | write | 停止保存某個節點的封包 |
-| `watch_list` | read | 關注中的節點、已保存的樣本數與涵蓋期間 |
-| `watch_history` | read | 關注節點的歷史：欄位趨勢或原始樣本 |
+| `watch_list` | read | 監看中的節點、已保存的樣本數與涵蓋期間 |
+| `watch_history` | read | 監看節點的歷史：欄位趨勢或原始樣本 |
 | `channel_list` | read | channel 設定，只顯示金鑰類型、不顯示金鑰 |
 | `channel_add` | write | 新增 channel |
 | `channel_set` | dangerous | 修改 channel |
@@ -152,7 +152,7 @@ TLS 的反向代理連線，不要把 8080 port 直接開放到網際網路。
 | `gateways` | 啟動時連線的節點（`tcp` 填 `host`／`port`，`serial` 填 `device`），可設 `read_only` 與 `restart` |
 | `safety` | 全域 `read_only`、`disabled_tools`、確認碼時效、mesh 速率限制、`expose_channel_keys` |
 | `discovery` | 掃描範圍上限（預設 /22）、並行數與逾時 |
-| `storage` | 資料庫路徑、訊息保留天數與關注名單樣本保留天數 |
+| `storage` | 資料庫路徑、訊息保留天數與監看名單樣本保留天數 |
 | `logging` | 日誌等級，輸出 `text` 或 `json` |
 
 設定檔中的閘道節點無法透過 MCP 移除，但可以停止與啟動，因為這不變更任何設定。

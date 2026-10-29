@@ -150,9 +150,21 @@ are kept for `storage.watch_retention_days` (90 by default).
 
 Each watched node writes roughly 150 rows a day when it reports position every
 15 minutes and telemetry every 30, which is a few megabytes over 90 days; a
-node that sends something every minute is closer to 30 MB. Keep the list to the
-nodes you actually follow, and shorten the retention on a small device such as
-a Raspberry Pi.
+node that sends something every minute is closer to 30 MB. Keeping the list to
+the nodes you actually follow is the lever that matters; shortening the
+retention bounds the file size but does not reduce how much is written.
+
+A gateway's own node is the expensive entry. Its device telemetry has been seen
+arriving every minute, about 1600 rows a day, so watching it costs around ten
+times a neighbour that only broadcasts periodically. The interval follows the
+node's own telemetry settings, so measure it rather than assume. Watch the
+gateway node when you want that trend recorded, not by default.
+
+Row counts understate what reaches the disk. Each sample is committed on its
+own, and SQLite writes whole pages for the table and for each of its indexes,
+so a 200-byte row costs tens of kilobytes of writes and one node at a sample
+per minute amounts to tens of megabytes a day. That is immaterial for disk
+space, but worth knowing on a device that boots from an SD card.
 
 ## Data and backups
 
