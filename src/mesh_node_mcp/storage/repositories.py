@@ -311,3 +311,134 @@ def _backup_from_row(row: sqlite3.Row) -> BackupRecord:
         principal=row["principal"],
         data=row["data"],
     )
+
+
+@dataclass(frozen=True, slots=True)
+class WatchEntry:
+    gateway_id: str
+    node_num: int
+    node_id: str
+    label: str | None = None
+    created_at: int = 0
+    principal: str | None = None
+    samples: int = 0
+    first_sample: int | None = None
+    last_sample: int | None = None
+
+
+def insert_watch_entry(conn: sqlite3.Connection, entry: WatchEntry) -> bool:
+    """Add a node to a gateway's watch list; False if it was already on it."""
+    cursor = conn.execute(
+        """
+        INSERT OR IGNORE INTO watch_list (
+            gateway_id, node_num, node_id, label, created_at, principal
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (
+            entry.gateway_id,
+            entry.node_num,
+            entry.node_id,
+            entry.label,
+            entry.created_at,
+            entry.principal,
+        ),
+    )
+    return cursor.rowcount == 1
+
+
+def delete_watch_entry(conn: sqlite3.Connection, gateway_id: str, node_num: int) -> bool:
+    return (
+        conn.execute(
+            "DELETE FROM watch_list WHERE gateway_id = ? AND node_num = ?",
+            (gateway_id, node_num),
+        ).rowcount
+        > 0
+    )
+
+
+def delete_watch_entries(conn: sqlite3.Connection, gateway_id: str) -> int:
+    """Forget a gateway's whole list; its samples are left to expire."""
+    return conn.execute("DELETE FROM watch_list WHERE gateway_id = ?", (gateway_id,)).rowcount
+
+
+def list_watch_entries(
+    conn: sqlite3.Connection, *, gateway_id: str | None = None
+) -> list[WatchEntry]:
+    """Watch list entries with how many samples are stored for each."""
+    sql = """
+        SELECT w.*, COUNT(s.id) AS samples, MIN(s.time) AS first_sample, MAX(s.time) AS last_sample
+        FROM watch_list AS w
+        LEFT JOIN node_samples AS s
+            ON s.gateway_id = w.gateway_id AND s.node_num = w.node_num
+    """
+    params: list[Any] = []
+    if gateway_id is not None:
+        sql += " WHERE w.gateway_id = ?"
+        params.append(gateway_id)
+    sql += " GROUP BY w.gateway_id, w.node_num ORDER BY w.gateway_id, w.created_at"
+    return [
+        WatchEntry(
+            gateway_id=row["gateway_id"],
+            node_num=row["node_num"],
+            node_id=row["node_id"],
+            label=row["label"],
+            created_at=row["created_at"],
+            principal=row["principal"],
+            samples=int(row["samples"]),
+            first_sample=row["first_sample"],
+            last_sample=row["last_sample"],
+        )
+        for row in conn.execute(sql, params).fetchall()
+    ]
+
+
+def watched_nodes(conn: sqlite3.Connection) -> set[tuple[str, int]]:
+    rows = conn.execute("SELECT gateway_id, node_num FROM watch_list").fetchall()
+    return {(row["gateway_id"], int(row["node_num"])) for row in rows}
+
+
+@dataclass(frozen=True, slots=True)
+class SampleRecord:
+    gateway_id: str
+    node_num: int
+    time: int
+    kind: str
+    payload: dict[str, Any]
+    variant: str | None = None
+    packet_id: int | None = None
+    rx_snr: float | None = None
+    rx_rssi: int | None = None
+    hops: int | None = None
+    channel_index: int | None = None
+    via_mqtt: bool = False
+
+
+def insert_sample(conn: sqlite3.Connection, record: SampleRecord) -> bool:
+    """Store one received packet; False if this packet is already stored."""
+    cursor = conn.execute(
+        """
+        INSERT OR IGNORE INTO node_samples (
+            gateway_id, node_num, time, kind, variant, packet_id,
+            rx_snr, rx_rssi, hops, channel_index, via_mqtt, payload
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            record.gateway_id,
+            record.node_num,
+            record.time,
+            record.kind,
+            record.variant,
+            record.packet_id,
+            record.rx_snr,
+            record.rx_rssi,
+            record.hops,
+            record.channel_index,
+            int(record.via_mqtt),
+            json.dumps(record.payload, ensure_ascii=False, sort_keys=True),
+        ),
+    )
+    return cursor.rowcount == 1
+
+
+def delete_samples_before(conn: sqlite3.Connection, cutoff: int) -> int:
+    return conn.execute("DELETE FROM node_samples WHERE time < ?", (cutoff,)).rowcount

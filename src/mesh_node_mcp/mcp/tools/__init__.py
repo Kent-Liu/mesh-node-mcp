@@ -13,6 +13,7 @@ from mesh_node_mcp.mcp.tools import (
     nodes,
     security,
     settings,
+    watch,
 )
 from mesh_node_mcp.mcp.tools.common import ToolSpec
 
@@ -24,6 +25,7 @@ ALL_SPECS: tuple[ToolSpec, ...] = (
     *config.SPECS,
     *messages.SPECS,
     *diagnostics.SPECS,
+    *watch.SPECS,
     *settings.SPECS,
     *security.SPECS,
     *backups.SPECS,

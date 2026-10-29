@@ -62,13 +62,22 @@ class GatewayRegistry(Protocol):
     def start_gateway(self, gateway_id: str) -> bool: ...
 
 
+class WatchCleanup(Protocol):
+    async def forget_gateway(self, gateway_id: str) -> None: ...
+
+
 class GatewayAdminService:
     def __init__(
-        self, registry: GatewayRegistry, database: Database, runner: OperationRunner
+        self,
+        registry: GatewayRegistry,
+        database: Database,
+        runner: OperationRunner,
+        watch: WatchCleanup | None = None,
     ) -> None:
         self._registry = registry
         self._database = database
         self._runner = runner
+        self._watch = watch
 
     async def restore(self) -> None:
         """Register the stored gateways and the stops made before this process started."""
@@ -181,6 +190,8 @@ class GatewayAdminService:
                 delete_gateway_stop(conn, gateway_id)
 
             await self._database.run(forget)
+            if self._watch is not None:
+                await self._watch.forget_gateway(gateway_id)
             return None
 
         return await self._runner.run(

@@ -10,7 +10,7 @@ from starlette.types import ASGIApp
 
 from mesh_node_mcp import __version__
 from mesh_node_mcp.auth import BearerTokenMiddleware
-from mesh_node_mcp.config import AppConfig, resolve_tokens
+from mesh_node_mcp.config import AppConfig, StorageConfig, resolve_tokens
 from mesh_node_mcp.gateway.manager import GatewayManager
 from mesh_node_mcp.health import health_file_path, heartbeat_loop
 from mesh_node_mcp.mcp.server import create_mcp_server
@@ -34,8 +34,9 @@ from mesh_node_mcp.services.operations import OperationRunner
 from mesh_node_mcp.services.registry import Services
 from mesh_node_mcp.services.responses import ResponseTracker
 from mesh_node_mcp.services.security_keys import SecurityKeyService
+from mesh_node_mcp.services.watch import SampleRecorder, WatchService, WatchSet
 from mesh_node_mcp.storage.database import Database
-from mesh_node_mcp.storage.repositories import delete_messages_before
+from mesh_node_mcp.storage.repositories import delete_messages_before, delete_samples_before
 
 logger = logging.getLogger(__name__)
 
@@ -70,9 +71,20 @@ async def serve(config: AppConfig) -> None:
         manager, ConfirmationStore(config.safety.confirmation_ttl_seconds), audit
     )
     admin = AdminSender(manager, responses)
+    watched = WatchSet()
+    watch = WatchService(
+        manager,
+        manager,
+        database,
+        runner,
+        watched,
+        retention_days=config.storage.watch_retention_days,
+    )
+    samples = SampleRecorder(database, watched)
+    manager.add_listener(samples.on_event)
     services = Services(
         gateways=GatewayService(manager),
-        gateway_admin=GatewayAdminService(manager, database, runner),
+        gateway_admin=GatewayAdminService(manager, database, runner, watch),
         nodes=NodeService(manager),
         channels=ChannelService(manager),
         channel_admin=ChannelAdminService(manager, runner, admin, audit),
@@ -84,8 +96,10 @@ async def serve(config: AppConfig) -> None:
         messages=MessageService(manager, manager, database, responses, limiter, audit),
         diagnostics=DiagnosticsService(manager, manager, responses, limiter, audit),
         discovery=DiscoveryService(config.discovery, manager, audit),
+        watch=watch,
     )
     await services.gateway_admin.restore()
+    await services.watch.restore()
     mcp_server = create_mcp_server(services, config.safety)
     app = build_asgi_app(config, mcp_server)
     uvicorn_config = uvicorn.Config(
@@ -109,7 +123,8 @@ async def serve(config: AppConfig) -> None:
         async with anyio.create_task_group() as tg:
             tg.start_soon(heartbeat_loop, health_file_path())
             tg.start_soon(recorder.run)
-            tg.start_soon(retention_loop, database, config.storage.message_retention_days)
+            tg.start_soon(samples.run)
+            tg.start_soon(retention_loop, database, config.storage)
             tg.start_soon(manager.run)
             await server.serve()
             tg.cancel_scope.cancel()
@@ -117,10 +132,15 @@ async def serve(config: AppConfig) -> None:
         database.close()
 
 
-async def retention_loop(database: Database, retention_days: int) -> None:
+async def retention_loop(database: Database, storage: StorageConfig) -> None:
     while True:
-        cutoff = int(time.time()) - retention_days * 86400
-        removed = await database.run(lambda conn, c=cutoff: delete_messages_before(conn, c))
-        if removed:
-            logger.info("removed %d messages older than %d days", removed, retention_days)
+        now = int(time.time())
+        for what, days, prune in (
+            ("messages", storage.message_retention_days, delete_messages_before),
+            ("samples", storage.watch_retention_days, delete_samples_before),
+        ):
+            cutoff = now - days * 86400
+            removed = await database.run(lambda conn, c=cutoff, p=prune: p(conn, c))
+            if removed:
+                logger.info("removed %d %s older than %d days", removed, what, days)
         await anyio.sleep(RETENTION_INTERVAL_SECONDS)

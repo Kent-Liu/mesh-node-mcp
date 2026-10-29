@@ -117,11 +117,15 @@ class DiscoveryConfig(_Model):
 
 
 DEFAULT_MESSAGE_RETENTION_DAYS = 30
+# Watched nodes are kept longer than messages: the point of the watch list is
+# trends over weeks (W-3).
+DEFAULT_WATCH_RETENTION_DAYS = 90
 
 
 class StorageConfig(_Model):
     path: Path = Path("/data/mesh-node-mcp.db")
     message_retention_days: int = Field(default=DEFAULT_MESSAGE_RETENTION_DAYS, ge=1)
+    watch_retention_days: int = Field(default=DEFAULT_WATCH_RETENTION_DAYS, ge=1)
 
 
 class LoggingConfig(_Model):

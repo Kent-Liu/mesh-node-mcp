@@ -93,4 +93,49 @@ CREATE TABLE gateway_stops (
 );
 """
 
-MIGRATIONS: tuple[str, ...] = (_V1, _V2, _V3, _V4)
+_V5 = """
+-- Nodes whose packets are kept for trend queries (W-1). The list belongs to a
+-- gateway; gateways from the configuration file are not in `gateways`, so this
+-- is not a foreign key.
+CREATE TABLE watch_list (
+    gateway_id  TEXT    NOT NULL,
+    node_num    INTEGER NOT NULL,
+    node_id     TEXT    NOT NULL,
+    label       TEXT,
+    created_at  INTEGER NOT NULL,
+    principal   TEXT,
+    PRIMARY KEY (gateway_id, node_num)
+);
+
+-- What was received from a watched node (W-2). `payload` holds the decoded
+-- contents as JSON keyed by field name, deliberately not one column per metric:
+-- telemetry gains fields and moves metrics between its variants as firmware
+-- evolves, and queries by field name stay continuous across such a change.
+CREATE TABLE node_samples (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    gateway_id    TEXT    NOT NULL,
+    node_num      INTEGER NOT NULL,
+    time          INTEGER NOT NULL,
+    kind          TEXT    NOT NULL,
+    variant       TEXT,
+    packet_id     INTEGER,
+    rx_snr        REAL,
+    rx_rssi       INTEGER,
+    hops          INTEGER,
+    channel_index INTEGER,
+    via_mqtt      INTEGER NOT NULL DEFAULT 0,
+    payload       TEXT    NOT NULL
+);
+
+-- Nodes resend buffered packets when a client reconnects. Packet ids are random
+-- 32-bit values, so over a long retention two unrelated packets can collide and
+-- the later one is dropped; losing one sample of a trend is the cheaper trade.
+CREATE UNIQUE INDEX node_samples_packet
+    ON node_samples (gateway_id, node_num, kind, packet_id)
+    WHERE packet_id IS NOT NULL;
+
+CREATE INDEX node_samples_by_node ON node_samples (gateway_id, node_num, time);
+CREATE INDEX node_samples_by_time ON node_samples (time);
+"""
+
+MIGRATIONS: tuple[str, ...] = (_V1, _V2, _V3, _V4, _V5)

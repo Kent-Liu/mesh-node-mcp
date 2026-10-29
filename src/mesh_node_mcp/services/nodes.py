@@ -301,10 +301,15 @@ def _position(raw: dict[str, Any] | None) -> Position | None:
     )
 
 
+def snake_case(key: str) -> str:
+    """Protobuf field names arrive camelCased from the SDK's JSON conversion."""
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", key).lower()
+
+
 def snake_keys(raw: dict[str, Any] | None) -> dict[str, Any] | None:
     if not raw:
         return None
-    return {re.sub(r"(?<!^)(?=[A-Z])", "_", key).lower(): value for key, value in raw.items()}
+    return {snake_case(key): value for key, value in raw.items()}
 
 
 def _deep_copy(value: Any) -> Any:

@@ -48,6 +48,8 @@ discovery:
 storage:
   path: /data/mesh-node-mcp.db
   message_retention_days: 30
+  # How long the samples of watched nodes are kept (watch_add, watch_history).
+  watch_retention_days: 90
 
 logging:
   level: INFO

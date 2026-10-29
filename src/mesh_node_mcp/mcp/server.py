@@ -17,6 +17,7 @@ from mesh_node_mcp.mcp.tools import (
     security,
     settings,
     validate_disabled_tools,
+    watch,
 )
 from mesh_node_mcp.mcp.tools.common import ToolRegistrar
 from mesh_node_mcp.services.registry import Services
@@ -50,6 +51,7 @@ def create_mcp_server(services: Services, safety: SafetyConfig | None = None) ->
     config.register(tools, services.node_config)
     messages.register(tools, services.messages)
     diagnostics.register(tools, services.diagnostics)
+    watch.register(tools, services.watch)
     settings.register(tools, services.settings)
     security.register(tools, services.keys)
     backups.register(tools, services.backups)

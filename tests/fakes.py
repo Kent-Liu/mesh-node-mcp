@@ -23,7 +23,12 @@ from meshtastic.protobuf import (
 )
 from pubsub import pub
 
-from mesh_node_mcp.config import AppConfig, DiscoveryConfig, RateLimitConfig
+from mesh_node_mcp.config import (
+    DEFAULT_WATCH_RETENTION_DAYS,
+    AppConfig,
+    DiscoveryConfig,
+    RateLimitConfig,
+)
 from mesh_node_mcp.gateway.connection import GatewayEndpoint
 from mesh_node_mcp.gateway.events import MeshEvent
 from mesh_node_mcp.gateway.manager import GatewayManager, GatewayNotFoundError
@@ -48,6 +53,7 @@ from mesh_node_mcp.services.operations import OperationRunner
 from mesh_node_mcp.services.registry import Services
 from mesh_node_mcp.services.responses import TOPIC_ROUTING, ResponseTracker
 from mesh_node_mcp.services.security_keys import SecurityKeyService, derive_public_key
+from mesh_node_mcp.services.watch import WatchService, WatchSet
 from mesh_node_mcp.storage.database import IN_MEMORY, Database
 
 GATEWAY_NUM = 0xA1B2C3D4
@@ -533,12 +539,21 @@ def make_fixture(
         if isinstance(iface, FakeInterface):
             answer_admin(iface, fixture.acks, gateway_id=gateway_id)
     source = StaticStatusSource(statuses)
+    watch = WatchService(
+        caller,
+        source,
+        fixture.database,
+        fixture.runner,
+        WatchSet(),
+        retention_days=DEFAULT_WATCH_RETENTION_DAYS,
+    )
     services = Services(
         gateways=GatewayService(source),
         gateway_admin=GatewayAdminService(
             GatewayManager(minimal_config(), interface_factory=FakeFactory()),
             fixture.database,
             fixture.runner,
+            watch,
         ),
         nodes=NodeService(caller),
         channels=ChannelService(caller),
@@ -560,6 +575,7 @@ def make_fixture(
         messages=fixture.service,
         diagnostics=fixture.diagnostics,
         discovery=DiscoveryService(DiscoveryConfig(), source, AuditLog(fixture.database)),
+        watch=watch,
     )
     return services, fixture
 
