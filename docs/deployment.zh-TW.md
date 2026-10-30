@@ -148,12 +148,68 @@ telemetry 設定，請實測而不要假設。要記錄閘道節點的趨勢時�
 筆的節點每天累計為數十 MB。這對磁碟空間無關緊要，但在以 SD 卡開機的裝置上值得
 知道。
 
+## 訊息通知
+
+client 不必反覆呼叫 `message_list`，可以用 `webhook_set` 註冊 webhook 端點，再以
+`webhook_subscribe` 訂閱某個 channel，或閘道節點收到的私訊。每則符合的訊息收到後
+都會連同內容送到端點；透過本服務送出的訊息不會通知。每個 token 只有一個端點，也只
+看得到自己的訂閱；同一個 channel 可以由多個 token 各自訂閱。
+
+- URL 必須是 https，主機名稱解析出的位址也必須全部是公開位址：私有網段、
+  loopback、link-local，以及 Tailscale 使用的 CGNAT 網段都會被拒絕，也不跟隨
+  redirect。`webhooks.allow_private_targets` 可在本機開發時放寬位址檢查，但 https
+  仍是必要條件，接收端的憑證必須是容器信任的。
+- `webhook_set` 會先送出 `ping` 事件，端點沒有回應 2xx 就不會儲存任何設定。
+- 每個請求都帶有 `X-Mesh-Node-Event`、`X-Mesh-Node-Delivery`（重試時不變，可用來
+  去重）與 `X-Mesh-Node-Signature: t=<unix 秒>,v1=<hex>`，`v1` 是以金鑰對
+  `<t>.<原始本文>` 計算的 HMAC-SHA256。請在解析 JSON 之前以原始本文驗證，並拒絕
+  過舊的時間戳記：
+
+  ```python
+  import hashlib, hmac, time
+
+  def verify(secret: str, header: str, body: bytes, tolerance: int = 300) -> bool:
+      fields = dict(part.split("=", 1) for part in header.split(","))
+      timestamp = int(fields["t"])
+      expected = hmac.new(
+          secret.encode(), f"{timestamp}.".encode() + body, hashlib.sha256
+      ).hexdigest()
+      return abs(time.time() - timestamp) <= tolerance and hmac.compare_digest(
+          expected, fields["v1"]
+      )
+  ```
+
+- 每則通知在大約六分鐘內最多嘗試四次，只有連線錯誤、逾時、429 與 5xx 才會重試。
+  通知的到達順序不保證，請依訊息 `id` 排序。最終放棄的通知會列在
+  `webhook_failures`，保留 `storage.webhook_failure_retention_days` 天（預設 7）；
+  服務重啟時，尚未送出的通知會遺失。每則通知都帶有訊息 id，client 可以用
+  `message_list` 補取漏掉的訊息。
+- 派送失敗的端點不會被停用，`webhook_status` 會標示最後一次的錯誤與連續失敗次數。
+- 從設定檔移除某個 token 後，該 token 的端點就不再收到通知。
+
+## 對話模式
+
+`chat_start` 開啟與某個 channel 的對話，或以私訊與某個節點對話。之後 Agent 以
+`chat_send` 轉送使用者的文字（超過 200 bytes 時自動切成最多五則），並把對方的回覆
+呈現給使用者。對話以 `chat_stop` 結束；雙向都沒有訊息達 30 分鐘，或服務重啟時，
+也會自動結束。
+
+回覆送到 Agent 的方式有兩種：
+
+- 沒有 webhook 端點時，Agent 呼叫 `chat_wait`：有訊息就立即回傳，否則等到
+  `timeout_seconds`（預設 60 秒，上限 300 秒）。MCP client 自己的工具呼叫逾時必須比
+  這個值長。每次呼叫都是 Agent 模型的一輪推論，等待越久越省 token，但等待期間使用者
+  輸入的文字要等呼叫返回後才會送出。
+- token 已註冊端點時，回覆改為送到端點，`chat_ids` 中帶有對話 id，Agent 不需要輪詢。
+  服務只負責把請求送到，要讓 Agent 因此開始新的一輪，由 client 端處理。端點沒有收下
+  的回覆，仍會在下一次 `chat_send` 或 `chat_wait` 時取回。
+
 ## 資料與備份
 
 `mesh-node-mcp-data` volume 存放 SQLite 資料庫：收到與送出的訊息（保留
 `storage.message_retention_days` 天）、監看節點的樣本（保留
-`storage.watch_retention_days` 天）、稽核紀錄、以 `gateway_add` 新增的閘道節點，
-以及以 `config_backup` 建立的節點備份。節點備份含有節點的秘密（私鑰、Wi-Fi 密碼、
+`storage.watch_retention_days` 天）、稽核紀錄、以 `gateway_add` 新增的閘道節點、
+webhook 端點與其簽章金鑰，以及以 `config_backup` 建立的節點備份。節點備份含有節點的秘密（私鑰、Wi-Fi 密碼、
 channel 與 MQTT 金鑰），這個 volume 及其任何複本都要當成機密資料保管，不再需要的
 備份請以 `config_backup_delete` 刪除。請在服務停止時備份 volume：
 
@@ -183,6 +239,10 @@ unhealthy，因此節點離線不會導致容器反覆重啟；連線狀態請�
 | 閘道節點每隔幾秒或幾分鐘就重新連線 | 有其他 TCP client（手機 App、CLI、另一份服務）在使用同一顆節點；需要時可用 `gateway_stop` 把節點讓出去 |
 | 閘道節點一直是 `stopped` | 有人呼叫過 `gateway_stop`，或斷線後 `restart` 設為 `no`；以 `gateway_start` 重新連線 |
 | `watch_history` 查不到資料 | 節點是在查詢期間之後才加入名單，或根本不在名單上；加入前的資料不會回溯保存 |
+| `webhook_set` 回傳 `webhook_target_refused` | 主機解析到私有、loopback、link-local 或 CGNAT（Tailscale）位址；端點必須能從公開網路連到 |
+| `webhook_set` 回傳 `webhook_unreachable` | 端點沒有以 2xx 回應 `ping`：接收端沒有執行、簽章驗證不通過，或憑證不被信任 |
+| 收不到通知了 | `webhook_status` 會顯示最後一次的錯誤；`webhook_failures` 列出漏掉的通知與訊息 id，可用 `message_list` 補取 |
+| `chat_wait` 因 client 逾時而失敗 | client 的工具呼叫逾時比 `timeout_seconds` 短 |
 | 開啟序列埠出現 `Permission denied` | 裝置群組不是 `dialout`；以 `group_add` 加入其 GID |
 | 探測時板子重新開機 | 部分 USB 橋接晶片在開啟序列埠時觸發 DTR/RTS；只探測確定要用的序列埠 |
 | `discovery_serial_ports` 沒有任何結果 | 裝置沒有傳進容器；使用 `devices` 或 serial-detect 覆寫檔（Linux） |

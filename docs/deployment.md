@@ -166,13 +166,81 @@ so a 200-byte row costs tens of kilobytes of writes and one node at a sample
 per minute amounts to tens of megabytes a day. That is immaterial for disk
 space, but worth knowing on a device that boots from an SD card.
 
+## Message notifications
+
+Instead of polling `message_list`, a client can register a webhook endpoint
+with `webhook_set` and subscribe it with `webhook_subscribe` to a channel, or
+to the direct messages a gateway receives. Each received message that matches
+is posted to the endpoint with its contents; messages sent through the service
+are not. A token has one endpoint, sees only its own subscriptions, and
+several tokens can subscribe to the same channel.
+
+- The URL must be https, and its host must resolve to public addresses only:
+  private ranges, loopback, link-local and the CGNAT range Tailscale uses are
+  refused, and redirects are not followed. `webhooks.allow_private_targets`
+  lifts the address check for local development; https stays required, so the
+  receiver then needs a certificate the container trusts.
+- `webhook_set` first sends a `ping` event and saves nothing unless the
+  endpoint answers it with a 2xx status.
+- Every request carries `X-Mesh-Node-Event`, `X-Mesh-Node-Delivery` (unchanged
+  across retries, for deduplication) and `X-Mesh-Node-Signature:
+  t=<unix seconds>,v1=<hex>`, where `v1` is the HMAC-SHA256 of
+  `<t>.<raw body>` keyed with the secret. Check it on the raw body before
+  parsing the JSON, and reject old timestamps:
+
+  ```python
+  import hashlib, hmac, time
+
+  def verify(secret: str, header: str, body: bytes, tolerance: int = 300) -> bool:
+      fields = dict(part.split("=", 1) for part in header.split(","))
+      timestamp = int(fields["t"])
+      expected = hmac.new(
+          secret.encode(), f"{timestamp}.".encode() + body, hashlib.sha256
+      ).hexdigest()
+      return abs(time.time() - timestamp) <= tolerance and hmac.compare_digest(
+          expected, fields["v1"]
+      )
+  ```
+
+- A notification is attempted up to four times over about six minutes, retrying
+  only after a connection error, a timeout, 429 or 5xx. Notifications may
+  arrive out of order; sort by the message `id`. What is given up on is listed
+  by `webhook_failures` for `storage.webhook_failure_retention_days` (7 by
+  default), and pending notifications are lost if the service restarts. Each
+  carries the message id, so a client can fetch what it missed with
+  `message_list`.
+- A failing endpoint is never disabled; `webhook_status` flags it with the
+  last error and the number of failures in a row.
+- Removing a token from the configuration stops deliveries to its endpoint.
+
+## Chat mode
+
+`chat_start` opens a chat with a channel or, by direct message, with one node.
+The agent then relays the user's text with `chat_send`, which splits text over
+200 bytes into up to five messages, and shows the user what comes back. A chat
+ends with `chat_stop`, after 30 minutes without a message in either direction,
+or when the service restarts.
+
+Replies reach the agent in one of two ways:
+
+- Without a webhook endpoint the agent calls `chat_wait`, which returns as soon
+  as a message arrives or after `timeout_seconds` (60 by default, at most 300).
+  The MCP client's own tool call timeout must be longer than that. Every call
+  is a turn of the agent's model, so a longer wait costs fewer tokens, but what
+  the user types while the call is waiting is only relayed after it returns.
+- With an endpoint registered for the token, replies are posted to it instead,
+  with the chat id in `chat_ids`, and the agent does not poll. The service only
+  delivers the request; turning it into a new turn of the agent is up to the
+  client. A reply the endpoint did not accept is still returned by the next
+  `chat_send` or `chat_wait`.
+
 ## Data and backups
 
 The `mesh-node-mcp-data` volume holds the SQLite database: received and sent
 messages (kept for `storage.message_retention_days`), samples of watched nodes
 (kept for `storage.watch_retention_days`), the audit log, gateways added with
-`gateway_add`, and node backups taken with `config_backup`. Node
-backups contain the nodes' secrets (private key, Wi-Fi password, channel and
+`gateway_add`, webhook endpoints with their signing secrets, and node backups
+taken with `config_backup`. Node backups contain the nodes' secrets (private key, Wi-Fi password, channel and
 MQTT keys), so treat the volume and any copy of it as sensitive, and remove
 backups you no longer need with `config_backup_delete`. Back the volume up with
 the service stopped:
@@ -205,6 +273,10 @@ connection state. Set `logging.format: json` for log collectors and
 | Gateway reconnects every few seconds or minutes | Another TCP client (phone app, CLI, second service) is using the same node; `gateway_stop` hands the node over for as long as you need it |
 | Gateway stays `stopped` | Someone called `gateway_stop`, or the connection dropped and `restart` is `no`; `gateway_start` connects again |
 | `watch_history` returns nothing | The node was put on the list after the period asked about, or is not on it at all; nothing is stored retroactively |
+| `webhook_set` returns `webhook_target_refused` | The host resolves to a private, loopback, link-local or CGNAT (Tailscale) address; endpoints must be reachable on the public internet |
+| `webhook_set` returns `webhook_unreachable` | The endpoint did not answer the `ping` with 2xx: the receiver is not running, rejects the signature, or its certificate is not trusted |
+| Notifications stopped arriving | `webhook_status` shows the last error; `webhook_failures` lists what was missed, with message ids for `message_list` |
+| `chat_wait` fails with a client timeout | The client's tool call timeout is shorter than `timeout_seconds` |
 | `Permission denied` opening a serial device | Device group differs from `dialout`; add its GID with `group_add` |
 | Board restarts when probed | Opening the port toggled DTR/RTS on some USB bridges; probe only the port you mean |
 | `discovery_serial_ports` shows nothing | The device is not passed into the container; use `devices` or the serial-detect override (Linux) |

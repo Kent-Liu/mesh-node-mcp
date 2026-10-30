@@ -14,6 +14,9 @@ the CLI, and ships as a container image for amd64 and arm64.
   own command queue and automatic reconnect
 - Read tools answer from the state the node already sent, without transmitting
 - A watch list keeps what chosen nodes report, for trends over weeks
+- Webhooks post received channel or direct messages to an agent as they
+  arrive, and chat mode relays a conversation between the user and a channel
+  or node
 - A gateway's connection can be stopped, handing the node's single TCP slot
   back without stopping the service
 - Writes show a "current → new" diff; dangerous changes need a one-time
@@ -110,6 +113,17 @@ risk of that call.
 | `watch_remove` | write | Stop keeping a node's packets |
 | `watch_list` | read | Watched nodes, stored sample counts and the period they cover |
 | `watch_history` | read | A watched node's history as a field trend or as raw samples |
+| `webhook_set` | write | Register this token's https endpoint and signing secret |
+| `webhook_remove` | write | Remove this token's endpoint and its subscriptions |
+| `webhook_subscribe` | write | Have a channel's or the direct messages' new messages posted to the endpoint |
+| `webhook_unsubscribe` | write | Remove a subscription |
+| `webhook_status` | read | This token's endpoint, subscriptions and delivery health |
+| `webhook_failures` | read | Notifications to this token's endpoint that were given up on |
+| `chat_start` | read | Start relaying a conversation with a channel or a node |
+| `chat_send` | write | Send the user's text in a chat, split when longer than one message |
+| `chat_wait` | read | Wait for replies in a chat |
+| `chat_stop` | read | End a chat |
+| `chat_list` | read | This token's open and recently ended chats |
 | `channel_list` | read | Channels, with key type instead of key |
 | `channel_add` | write | Add a channel |
 | `channel_set` | dangerous | Change a channel |
@@ -167,7 +181,8 @@ with its default. The main sections:
 | `gateways` | Nodes connected at startup (`tcp` with `host`/`port`, or `serial` with `device`), optionally `read_only` and `restart` |
 | `safety` | Global `read_only`, `disabled_tools`, confirmation lifetime, mesh rate limit, `expose_channel_keys` |
 | `discovery` | Largest scan range (default /22), concurrency and timeout |
-| `storage` | Database path, message retention and watch list retention |
+| `webhooks` | `allow_private_targets`, for local development only |
+| `storage` | Database path and how long messages, watch list samples and webhook failures are kept |
 | `logging` | Level and `text` or `json` output |
 
 Gateways listed in the file cannot be removed through MCP, but they can be
