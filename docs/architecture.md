@@ -60,6 +60,7 @@ MCP 2026-07-28 協定版本改為無狀態設計，對本專案有以下影響�
 | Multi Round-Trip Requests（elicitation） | 不作為高風險操作確認的唯一機制，因為並非所有 client 都支援；以確認碼為主 |
 | tasks 改為官方擴充（`io.modelcontextprotocol/tasks`） | C-7 非同步工作優先評估採用此擴充，client 支援不足時退回 job id 查詢工具 |
 | Streamable HTTP 請求本文上限 4 MiB | 工具參數皆為小型資料，不受影響 |
+| server 主動送出的通知需要 client 保持連線，且通知不會讓 Agent 開始新的一輪 | 不以 MCP 通知傳遞新訊息；事件通知採 webhook（6-5），對話模式採等待型工具，client 有 webhook 端點時改由 webhook 觸發（6-6） |
 
 ## 4. 閘道節點連線模型
 
@@ -255,6 +256,9 @@ SQLite 資料庫位於 `/data/mesh-node-mcp.db`（WAL 模式）。服務共用�
 | `config_backups` | 節點設定快照（S-4），含私鑰、Wi-Fi 密碼、channel 與 MQTT 金鑰 |
 | `watch_list` | 各閘道節點的監看名單（W-1） |
 | `node_samples` | 監看節點的封包樣本（W-2），依保留天數定期清除 |
+| `webhook_endpoints` | 各 token 的 webhook 端點（E-1），含簽章金鑰與最近一次派送結果 |
+| `webhook_subscriptions` | webhook 訂閱（E-4） |
+| `webhook_failures` | webhook 派送失敗紀錄（E-9），依保留天數定期清除 |
 | `favorite_snapshots` | 遠端節點最愛清單影子資料（F-35） |
 
 ### 6-1 訊息
@@ -296,6 +300,64 @@ SQLite 資料庫位於 `/data/mesh-node-mcp.db`（WAL 模式）。服務共用�
 - 查詢工具 `watch_history` 有兩種模式：指定欄位時回傳時間序列與統計摘要（最小、最大、平均、首末值與變化量），序列會依查詢範圍分桶，點數有上限；未指定欄位時回傳原始樣本，筆數同樣有上限，避免大量資料灌入 Agent。
 - 監看名單項目屬於閘道節點，移除閘道節點時一併刪除；已保存的樣本保留至過期，不隨之刪除（與訊息的處理方式一致）。
 
+### 6-5 事件通知（E-1～E-13）
+
+- 新訊息來源：`MessageRecorder` 寫入成功後，把帶有訊息 id 的紀錄發布給 `MessageFeed`。節點重新連線時重送的封包被唯一索引擋下（`insert_message` 回傳 `None`），不會發布，因此重複訊息不會觸發通知。`MessageFeed` 的 listener 在事件迴圈上執行，不可阻塞；webhook 派送與對話模式（6-6）都向它註冊。日後的節點警示（E-12）由 `SampleRecorder` 以同樣方式發布。
+- 訂閱比對：訂閱在記憶體保留一份，新增、移除時同步更新（同監看名單的做法）。channel 訂閱比對該 channel 收到的廣播訊息；DM 訂閱比對目的為閘道節點自身的訊息，以封包的 `to` 判斷，不看 channel index，可另限定發送節點。
+- 合併：同一則訊息對同一個端點只送一則通知。多筆訂閱或對話都符合時，通知中列出所有符合的 `subscription_ids` 與 `chat_ids`。
+- token 檢查：只派送給設定檔中仍存在的 token 的端點。token 移除後資料列保留但不派送，日後加回同名 token 即恢復。
+- 位址檢查（E-2）：註冊時與每次派送前都解析主機名稱，所有解析結果都必須是公開位址（Python `ipaddress` 的 `is_global`，CGNAT 不算公開位址）。連線時直接連往檢查過的 IP，TLS 仍以原主機名稱送出 SNI 並驗證憑證（`httpx2` 的 `sni_hostname` 擴充），避免檢查之後 DNS 改指向內部位址（DNS rebinding）。不跟隨 redirect，3xx 視為失敗。`webhooks.allow_private_targets` 只放寬位址檢查，不放寬 https。
+- 請求格式：`POST`，本文為 JSON，附帶以下 header。
+  - `X-Mesh-Node-Event`：事件類型，例如 `message.received`、`ping`。
+  - `X-Mesh-Node-Delivery`：通知 id，同一則通知重試時不變，供接收端去重。
+  - `X-Mesh-Node-Signature`：`t=<unix 秒>,v1=<hex>`，`v1` 為以端點金鑰對 `<t>.<本文>` 計算的 HMAC-SHA256。接收端應驗證簽章，並拒絕時間差過大（例如超過 5 分鐘）的請求。
+
+  ```json
+  {
+    "event": "message.received",
+    "delivery_id": "6f1c2a9e4b7d4e0f",
+    "sent_at": "2026-10-30T08:15:02Z",
+    "gateway": "home-gw",
+    "subscription_ids": [3],
+    "chat_ids": [],
+    "message": {
+      "id": 5912,
+      "time": "2026-10-30T08:15:01Z",
+      "from_id": "!a1b2c3d4",
+      "from_name": "Example Node",
+      "to": "broadcast",
+      "channel_index": 0,
+      "channel_name": "LongFast",
+      "text": "hello",
+      "snr": 6.25,
+      "rssi": -71,
+      "hops": 0,
+      "via_mqtt": false
+    }
+  }
+  ```
+
+  `message` 的欄位與 `message_list` 回傳的訊息相同，另加 `channel_name`（範例省略了 `direction` 與值為空的欄位）。日後的事件類型使用自己的內容欄位，外層欄位不變（E-11）。
+- 重試（E-7）：每次請求逾時 10 秒。連線錯誤、逾時、5xx 與 429 才重試，共嘗試 4 次（立即、10 秒、1 分鐘、5 分鐘後）；其他 4xx 表示端點拒收，不重試。每則通知各自重試，因此到達順序不保證，接收端以訊息 id 或時間排序。每個端點同時進行的請求數上限為 4。待送通知只存在記憶體，服務重啟時遺失。
+- 結果記錄：每則通知的最終結果寫回 `webhook_endpoints`（最近派送時間、HTTP 狀態或錯誤、連續失敗次數，成功時歸零），`webhook_status` 據此標示有問題的端點，訂閱本身不停用。放棄的通知寫入 `webhook_failures`（時間、事件、訊息 id、嘗試次數、最後的 HTTP 狀態或錯誤），保留 `storage.webhook_failure_retention_days` 天（預設 7），與訊息共用定期清除迴圈。
+- 測試事件（E-3）：`webhook_set` 送出 `ping` 事件，不重試，未回應 2xx 即拒絕，並回傳狀態碼或錯誤。更換端點時，新端點通過測試後才取代舊端點，失敗時舊端點維持不變。
+- 金鑰：長度 16 至 256 字元。簽章需要原值，因此以明文存於資料庫（與 `config_backups` 的處理方式相同），任何工具都不回傳。稽核紀錄只記錄 URL 的主機名稱，不記錄路徑、查詢字串與金鑰。
+- 工具：`webhook_set`、`webhook_remove`、`webhook_subscribe`、`webhook_unsubscribe` 為一般寫入，寫入稽核紀錄；這些工具只改變服務自身的狀態，不受閘道節點唯讀限制。`webhook_status`、`webhook_failures` 為讀取。所有工具都只作用於呼叫者自己的 token（E-10）。尚未註冊端點時，`webhook_subscribe` 回傳錯誤並提示先呼叫 `webhook_set`。
+- 移除閘道節點時，透過與監看名單相同的清除掛勾刪除其訂閱（E-13）。
+
+### 6-6 對話模式（E-20～E-24）
+
+- 工具：`chat_start`、`chat_send`、`chat_wait`、`chat_stop`、`chat_list`。
+- 對話狀態只存在記憶體：chat id（隨機產生）、所屬 token、閘道節點、對象（channel index，或 DM 對象的 node num 與送出時使用的 channel index）、送達方式、讀取位置與最後活動時間。服務重啟後對話失效，工具回傳 `chat_not_found` 並提示重新開啟。每個 token 同時最多 5 個對話。
+- 讀取位置以訊息 id 表示。新訊息一律從 `messages` 查詢（id 大於讀取位置且符合對象），記憶體不另存訊息內容。channel 對話取該 channel 收到的廣播訊息，DM 對話取該節點傳給閘道節點的訊息。
+- `chat_start` 回傳最近 10 則符合的訊息作為前情，讀取位置設在最新一則。
+- `chat_wait`：若已有新訊息就立即回傳；否則等待 `MessageFeed` 喚醒此對話，或等到逾時（預設 60 秒，上限 300 秒）。逾時回傳空結果，不算錯誤。
+- 送達方式：`chat_start` 的 `delivery` 為 `auto`（預設）、`webhook` 或 `poll`。`auto` 在呼叫者已註冊端點時採 `webhook`，否則採 `poll`；指定 `webhook` 但沒有端點時回傳錯誤。`webhook` 模式下，符合的訊息併入 6-5 的通知（`chat_ids`），端點回應 2xx 後才記錄該訊息已送達此對話；`chat_send`、`chat_wait` 回傳時略過已送達的訊息，因此 webhook 送達失敗的訊息仍會由工具取回（E-22）。對話期間端點被移除時，對話改為 `poll`，並在下一次工具回傳時說明。
+- `chat_send`：閘道節點唯讀時拒絕。文字依 UTF-8 切成每段不超過 200 bytes，不切斷字元，優先在空白或標點處切開，各段依序沿用 `message_send` 的發送流程（各自通過速率限制，寫入訊息紀錄與稽核），不等待 ACK。送達狀態由背景工作等到 ACK 或逾時後寫回訊息紀錄，於下一次 `chat_send`、`chat_wait` 回傳。中途遇到速率限制時停止，回傳已送出的段數與尚未送出的內容（E-23）。
+- 送出的訊息不推送給 webhook，送達狀態只經由工具回傳。
+- 閒置結束：送出或收到訊息才算活動，`chat_wait` 的呼叫本身不算，因此無人回應時 Agent 不會無限輪詢下去。超過 30 分鐘沒有活動即結束對話，之後的工具呼叫回傳結束原因。移除閘道節點時，一併結束其對話。
+- 工具風險：`chat_send` 為一般寫入（在 mesh 上發送）。其他工具只改變服務記憶體中的對話狀態，列為讀取，不寫入稽核紀錄。
+
 ## 7. 設定檔
 
 設定檔路徑預設為 `/config/config.yaml`，容器以唯讀方式掛載。token 等敏感值以環境變數提供。
@@ -335,10 +397,14 @@ discovery:
   scan_concurrency: 64
   connect_timeout_seconds: 1.5
 
+webhooks:
+  allow_private_targets: false
+
 storage:
   path: /data/mesh-node-mcp.db
   message_retention_days: 30
   watch_retention_days: 90
+  webhook_failure_retention_days: 7
 
 logging:
   level: INFO
@@ -417,6 +483,8 @@ logging:
 │   │   ├── nodes.py
 │   │   ├── messages.py
 │   │   ├── watch.py              # 監看名單、樣本擷取與歷史查詢
+│   │   ├── webhooks.py          # webhook 端點、訂閱與派送
+│   │   ├── chat.py              # 對話模式
 │   │   ├── node_config.py       # 讀取與匯出設定
 │   │   ├── node_settings.py     # owner、config 區段、固定座標、最愛與忽略
 │   │   ├── security_keys.py     # 重新產生與設定金鑰對
@@ -445,6 +513,8 @@ logging:
 │           ├── nodes.py
 │           ├── messages.py
 │           ├── watch.py
+│           ├── webhooks.py
+│           ├── chat.py
 │           ├── config.py
 │           ├── settings.py
 │           ├── security.py
@@ -494,3 +564,4 @@ logging:
 | 容器內無 udev 時，`pyserial` 能否取得 USB VID/PID；`compose.serial-detect.yaml` 在 Linux 上的熱插拔行為 | DSC-1 |
 | OrbStack 轉接的 USB 序列埠在容器內的裝置路徑 | 部署文件 |
 | meshtasticd 模擬器映像檔能否用於 CI | 整合測試 |
+| 常見 MCP client 對單次工具呼叫的逾時預設，是否容許 `chat_wait` 的 300 秒上限 | 6-6、部署文件 |
