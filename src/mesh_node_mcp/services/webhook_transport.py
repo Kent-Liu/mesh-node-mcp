@@ -115,11 +115,11 @@ def address_refusal(address: str, *, allow_private: bool) -> str | None:
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
     if ip.is_unspecified or ip.is_multicast:
-        return f"{address} is not a unicast address"
+        return "not a unicast address"
     if allow_private or ip.is_global:
         return None
     # Python counts the CGNAT range (Tailscale's 100.64.0.0/10) as not global too.
-    return f"{address} is not a public address"
+    return "not a public address"
 
 
 def sign(secret: str, timestamp: int, body: bytes) -> str:
@@ -158,9 +158,10 @@ class WebhookSender:
         for address in addresses:
             refusal = address_refusal(address, allow_private=self._allow_private)
             if refusal is not None:
+                where = address if address == target.host else f"{target.host} ({address})"
                 raise ToolFailure(
                     "webhook_target_refused",
-                    f"{target.host} resolves to {refusal}",
+                    f"{where} is {refusal}",
                     hint="Webhook endpoints must be reachable on the public internet.",
                 )
         return addresses[0]

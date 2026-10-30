@@ -332,6 +332,8 @@ def test_http_url_is_refused_before_anything_is_sent() -> None:
         setup.register(url="http://hooks.example.com/")
     assert info.value.code == "invalid_argument"
     assert setup.sender.posted == []
+    entry = setup.database.run_sync(recent_audit)[0]
+    assert (entry["action"], entry["outcome"], entry["target"]) == ("webhook_set", "rejected", None)
 
 
 def test_requests_without_a_token_are_refused() -> None:

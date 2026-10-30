@@ -256,7 +256,6 @@ class WebhookService:
 
     async def set_endpoint(self, principal: str | None, url: str, secret: str) -> WebhookSetResult:
         owner = _require(principal)
-        target = parse_target(url)
         delivery_id = _delivery_id()
         body = _encode(
             {
@@ -266,12 +265,15 @@ class WebhookService:
                 "note": "Test notification sent when this endpoint was registered.",
             }
         )
+        host: str | None = None
         try:
+            target = parse_target(url)
+            host = target.host
             outcome = await self._sender.post(target, secret, EVENT_PING, delivery_id, body)
             if not outcome.ok:
                 raise _ping_failure(target.host, outcome)
         except ToolFailure as failure:
-            await self._record_audit("webhook_set", owner, "rejected", target.host, str(failure))
+            await self._record_audit("webhook_set", owner, "rejected", host, str(failure))
             raise
 
         now = int(time.time())
@@ -290,7 +292,7 @@ class WebhookService:
             "webhook_set",
             owner,
             "success",
-            target.host,
+            host,
             f"{'replaced' if replaced else 'registered'}; test event answered {outcome.status}",
         )
         return WebhookSetResult(
