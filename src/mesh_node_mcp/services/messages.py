@@ -41,8 +41,10 @@ logger = logging.getLogger(__name__)
 
 TOPIC_TEXT = "meshtastic.receive.text"
 
-# Meshtastic apps cap message text at 200 bytes so it fits a LoRa packet with headers.
-MAX_TEXT_BYTES = 200
+# Meshtastic apps allow 200 bytes of text per packet. A longer packet stays on
+# air longer and is lost more often to collisions and fading on weak or busy
+# links, so this service keeps to less.
+MAX_TEXT_BYTES = 150
 SEND_TIMEOUT_SECONDS = 15.0
 RECORDER_BUFFER = 1000
 

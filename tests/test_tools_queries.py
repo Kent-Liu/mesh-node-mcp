@@ -162,11 +162,11 @@ def test_message_tools() -> None:
                 "message_send", {"gateway": "gw", "text": "hi", "wait_for_ack": False}
             )
             listed = await client.call_tool("message_list", {"gateway": "gw"})
-            too_long = await client.call_tool("message_send", {"gateway": "gw", "text": "x" * 250})
+            too_long = await client.call_tool("message_send", {"gateway": "gw", "text": "x" * 151})
             return sent, listed, too_long
 
     sent, listed, too_long = anyio.run(scenario)
     assert sent.is_error is False
     assert sent.structured_content["delivery"] == "sent"
     assert [m["text"] for m in listed.structured_content["messages"]] == ["hi"]
-    assert too_long.is_error is True and "200 bytes" in too_long.content[0].text
+    assert too_long.is_error is True and "150 bytes" in too_long.content[0].text

@@ -13,7 +13,7 @@ from mesh_node_mcp.errors import ToolFailure
 from mesh_node_mcp.gateway.events import MeshEvent
 from mesh_node_mcp.gateway.models import ReadOnlyReason
 from mesh_node_mcp.mcp.server import create_mcp_server
-from mesh_node_mcp.services.chat import ChatService, split_text
+from mesh_node_mcp.services.chat import ChatService, number_parts, split_message, split_text
 from mesh_node_mcp.services.messages import BROADCAST_NUM, MessageFeed, MessageRecorder
 from mesh_node_mcp.services.webhook_transport import PostOutcome
 from tests.fakes import (
@@ -43,7 +43,7 @@ def test_short_text_is_one_part() -> None:
 
 def test_long_text_splits_at_spaces_within_the_limit() -> None:
     text = " ".join(f"word{i:03d}" for i in range(60))  # 479 bytes
-    parts = split_text(text)
+    parts = split_text(text, 200)
     assert len(parts) == 3
     assert all(len(p.encode()) <= 200 for p in parts)
     assert " ".join(parts) == text
@@ -52,7 +52,7 @@ def test_long_text_splits_at_spaces_within_the_limit() -> None:
 
 def test_cjk_text_is_split_on_character_boundaries() -> None:
     text = "中" * 100  # 300 bytes, no break opportunity
-    parts = split_text(text)
+    parts = split_text(text, 200)
     assert [len(p.encode()) for p in parts] == [198, 102]
     assert "".join(parts) == text
 
@@ -60,15 +60,27 @@ def test_cjk_text_is_split_on_character_boundaries() -> None:
 def test_cjk_text_prefers_full_width_punctuation() -> None:
     first = "今天天氣很好" * 8 + "。"  # 147 bytes
     text = first + "我們" * 30  # 180 more bytes
-    parts = split_text(text)
+    parts = split_text(text, 200)
     assert parts[0] == first
     assert "".join(parts) == text
 
 
 def test_emoji_are_not_broken() -> None:
     text = "🙂" * 60  # 4 bytes each
-    parts = split_text(text)
+    parts = split_text(text, 200)
     assert [len(p) for p in parts] == [50, 10]
+
+
+def test_text_that_fits_one_message_has_no_marker() -> None:
+    text = "中" * 50  # 150 bytes
+    assert number_parts(split_message(text)) == [text]
+
+
+def test_split_parts_are_numbered_within_the_limit() -> None:
+    text = "中" * 51  # 153 bytes
+    parts = number_parts(split_message(text))
+    assert parts == ["(1/2) " + "中" * 48, "(2/2) " + "中" * 3]
+    assert all(len(p.encode()) <= 150 for p in parts)
 
 
 # --- Service ------------------------------------------------------------------
@@ -244,7 +256,8 @@ def test_long_text_is_sent_in_parts() -> None:
         return await setup.chat.send("agent-a", start.chat.chat_id, text)
 
     result = setup.run(scenario)
-    assert [len(p.text) for p in result.sent] == [66, 66, 18]
+    assert [p.text[:6] for p in result.sent] == ["(1/4) ", "(2/4) ", "(3/4) ", "(4/4) "]
+    assert [len(p.text) for p in result.sent] == [54, 54, 54, 12]
     assert [c["text"] for c in setup.iface.sent] == [p.text for p in result.sent]
     assert result.unsent_text is None
 
@@ -253,7 +266,7 @@ def test_each_part_waits_until_the_previous_one_is_heard() -> None:
     # Sent back to back, a later part is lost on air while neighbours are still
     # relaying the earlier one.
     setup = Setup(ack_timeout_seconds=5)
-    text = "中" * 150  # three parts
+    text = "中" * 120  # three parts
 
     async def scenario() -> list[int]:
         start = await setup.chat.start("agent-a", "gw")
@@ -275,7 +288,7 @@ def test_a_part_never_heard_holds_the_next_one_back_only_for_a_while() -> None:
     async def scenario() -> tuple[Any, float]:
         start = await setup.chat.start("agent-a", "gw")
         began = time.monotonic()
-        result = await setup.chat.send("agent-a", start.chat.chat_id, "中" * 150)
+        result = await setup.chat.send("agent-a", start.chat.chat_id, "中" * 120)
         return result, time.monotonic() - began
 
     result, elapsed = setup.run(scenario)
@@ -307,7 +320,8 @@ def test_rate_limit_part_way_returns_the_rest() -> None:
     result = setup.run(scenario)
     assert len(result.sent) == 2
     assert result.unsent_text is not None and result.unsent_text.startswith("word")
-    assert " ".join([*(p.text for p in result.sent), result.unsent_text]) == text
+    sent_text = [p.text.split(" ", 1)[1] for p in result.sent]
+    assert " ".join([*sent_text, result.unsent_text]) == text
     assert result.error is not None and result.error.startswith("rate_limited")
 
 

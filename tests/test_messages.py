@@ -74,10 +74,10 @@ def audit(fx: MessageFixture) -> list[dict[str, Any]]:
     ("text", "ok"),
     [
         ("hi", True),
-        ("a" * 200, True),
-        ("a" * 201, False),
-        ("中" * 66, True),
-        ("中" * 67, False),
+        ("a" * 150, True),
+        ("a" * 151, False),
+        ("中" * 50, True),
+        ("中" * 51, False),
         ("  ", False),
     ],
 )

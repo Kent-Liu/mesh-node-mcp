@@ -49,7 +49,9 @@ Risk: read-only. Starting a chat transmits nothing; chat_send does.
 CHAT_SEND_DESCRIPTION = f"""\
 Send the user's text in a chat, unchanged. Text over {MAX_TEXT_BYTES} bytes
 of UTF-8 is split into several mesh messages (at most {MAX_PARTS}), preferably
-at spaces or punctuation; `sent` lists each part. Each part waits until the
+at spaces or punctuation, and each part starts with a marker such as "(1/3) "
+so the receiver can tell when one is missing; `sent` lists each part as sent.
+Each part waits until the
 previous one was heard relayed or acknowledged, at most {PART_GAP_SECONDS:.0f} seconds,
 because a part sent right after another is easily lost on air; a long text
 therefore takes a while. If sending stops part way, for example at the rate

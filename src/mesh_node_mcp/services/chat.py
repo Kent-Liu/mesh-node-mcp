@@ -79,6 +79,9 @@ PUSH_GIVE_UP_SECONDS = 10 * 60
 # An ended chat is remembered this long, so later calls can say why it ended.
 ENDED_KEPT_SECONDS = 60 * 60
 
+# Each part of a split text starts with "(1/3) " so the receiver knows how many
+# to expect and notices one lost on air.
+_MARKER_BYTES = len(f"({MAX_PARTS}/{MAX_PARTS}) ".encode())
 # Where a long text is preferably split: after whitespace or punctuation,
 # including the full-width punctuation of CJK text.
 _BREAK = re.compile(r"[\s,.;:!?，。、；：！？]")  # noqa: RUF001
@@ -108,7 +111,7 @@ class ChatInfo(BaseModel):
 class SentPart(BaseModel):
     message_id: int
     packet_id: int
-    text: str
+    text: str = Field(description="Text as sent, with its part marker when the text was split")
 
 
 class DeliveryUpdate(BaseModel):
@@ -308,13 +311,14 @@ class ChatService:
                 f"chat {chat_id} has ended ({chat.ended_reason})",
                 hint="Start a new chat with chat_start if the user wants to continue.",
             )
-        parts = split_text(text)
-        if len(parts) > MAX_PARTS:
+        pieces = split_message(text)
+        if len(pieces) > MAX_PARTS:
             raise ToolFailure(
                 "invalid_argument",
-                f"text needs {len(parts)} messages; at most {MAX_PARTS} are sent for one call",
+                f"text needs {len(pieces)} messages; at most {MAX_PARTS} are sent for one call",
                 hint=f"Each mesh message holds {MAX_TEXT_BYTES} bytes; shorten the text.",
             )
+        parts = number_parts(pieces)
         to = f"!{chat.peer_num:08x}" if chat.peer_num is not None else None
         destination = chat.peer_num if chat.peer_num is not None else BROADCAST_NUM
         sent: list[SentPart] = []
@@ -337,7 +341,7 @@ class ChatService:
             except ToolFailure as failure:
                 if not sent:
                     raise
-                unsent = " ".join(parts[position:])
+                unsent = " ".join(pieces[position:])
                 error = str(failure)
                 break
             sent.append(
@@ -604,6 +608,20 @@ class ChatService:
             active=chat.active,
             ended_reason=chat.ended_reason,
         )
+
+
+def split_message(text: str) -> list[str]:
+    """Split text into the pieces chat_send sends, leaving room for part markers."""
+    pieces = split_text(text)
+    if len(pieces) <= 1:
+        return pieces
+    return split_text(text, MAX_TEXT_BYTES - _MARKER_BYTES)
+
+
+def number_parts(pieces: list[str]) -> list[str]:
+    if len(pieces) <= 1:
+        return pieces
+    return [f"({n}/{len(pieces)}) {piece}" for n, piece in enumerate(pieces, 1)]
 
 
 def split_text(text: str, limit: int = MAX_TEXT_BYTES) -> list[str]:
