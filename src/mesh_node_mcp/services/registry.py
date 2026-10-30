@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from mesh_node_mcp.services.backups import BackupService
 from mesh_node_mcp.services.channel_admin import ChannelAdminService
 from mesh_node_mcp.services.channels import ChannelService
+from mesh_node_mcp.services.chat import ChatService
 from mesh_node_mcp.services.device_actions import DeviceActionService
 from mesh_node_mcp.services.diagnostics import DiagnosticsService
 from mesh_node_mcp.services.discovery import DiscoveryService
@@ -36,3 +37,4 @@ class Services:
     discovery: DiscoveryService
     watch: WatchService
     webhooks: WebhookService
+    chat: ChatService

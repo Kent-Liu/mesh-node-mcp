@@ -85,12 +85,12 @@ DISPATCH_BUFFER = 1000
 class ChatRouter(Protocol):
     """Chat mode's part in notifications (6-6), so one message gives one notification."""
 
-    def webhook_chats(self, record: MessageRecord, own_num: int | None) -> dict[str, list[str]]:
-        """Chats, by token, that are pushed by webhook and want this message."""
+    def webhook_chats(self, record: MessageRecord) -> dict[str, list[str]]:
+        """Chats, by token, waiting for this message to be pushed to their endpoint."""
         ...
 
-    def pushed(self, chat_ids: Sequence[str], message_id: int) -> None:
-        """The endpoint accepted the message for these chats."""
+    def push_settled(self, chat_ids: Sequence[str], message_id: int, *, delivered: bool) -> None:
+        """The push of a message ended; if it was not delivered the chat must return it."""
         ...
 
     def endpoint_removed(self, principal: str) -> None: ...
@@ -225,8 +225,9 @@ class WebhookService:
     def attach_chats(self, chats: ChatRouter) -> None:
         self._chats = chats
 
-    def has_endpoint(self, principal: str) -> bool:
-        return principal in self._endpoints
+    def can_push(self, principal: str | None) -> bool:
+        """Whether notifications for this token would currently be posted."""
+        return principal is not None and principal in self._endpoints and self._is_active(principal)
 
     async def restore(self) -> None:
         endpoints = await self._database.run(list_webhook_endpoints)
@@ -461,6 +462,7 @@ class WebhookService:
                 for delivery in deliveries:
                     if self._pending.get(delivery.principal, 0) >= MAX_PENDING_PER_ENDPOINT:
                         await self._give_up(delivery, 0, PostOutcome(error="too many pending"))
+                        self._settle_chats(delivery, delivered=False)
                         continue
                     self._pending[delivery.principal] = self._pending.get(delivery.principal, 0) + 1
                     tg.start_soon(self._deliver, delivery)
@@ -480,11 +482,13 @@ class WebhookService:
             if _matches(subscription, record, own_num):
                 matched.setdefault(subscription.principal, []).append(subscription.id)
         if self._chats is not None:
-            chat_routes = self._chats.webhook_chats(record, own_num)
+            chat_routes = self._chats.webhook_chats(record)
 
         deliveries: list[_Delivery] = []
         for principal in sorted(set(matched) | set(chat_routes)):
-            if principal not in self._endpoints or not self._is_active(principal):
+            if not self.can_push(principal):
+                if principal in chat_routes and self._chats is not None:
+                    self._chats.push_settled(chat_routes[principal], record.id, delivered=False)
                 continue
             delivery_id = _delivery_id()
             chat_ids = chat_routes.get(principal, [])
@@ -511,14 +515,21 @@ class WebhookService:
         return deliveries
 
     async def _deliver(self, delivery: _Delivery) -> None:
+        delivered = False
         try:
-            await self._attempt_all(delivery)
+            delivered = await self._attempt_all(delivery)
         except Exception:
             logger.exception("webhook delivery %s failed unexpectedly", delivery.delivery_id)
         finally:
             self._pending[delivery.principal] -= 1
+            self._settle_chats(delivery, delivered=delivered)
 
-    async def _attempt_all(self, delivery: _Delivery) -> None:
+    def _settle_chats(self, delivery: _Delivery, *, delivered: bool) -> None:
+        if delivery.chat_ids and delivery.message_id is not None and self._chats is not None:
+            self._chats.push_settled(delivery.chat_ids, delivery.message_id, delivered=delivered)
+
+    async def _attempt_all(self, delivery: _Delivery) -> bool:
+        """Post a notification, retrying as needed; True once the endpoint accepted it."""
         outcome = PostOutcome(error="not attempted")
         attempts = 0
         endpoint: WebhookEndpoint | None = None
@@ -528,7 +539,7 @@ class WebhookService:
             endpoint = self._endpoints.get(delivery.principal)
             if endpoint is None:
                 # Removed while the notification was pending: nobody wants it any more.
-                return
+                return False
             limit = self._limits.setdefault(
                 delivery.principal, anyio.Semaphore(MAX_CONCURRENT_PER_ENDPOINT)
             )
@@ -558,11 +569,9 @@ class WebhookService:
                 error=None if outcome.ok else outcome.describe(),
             )
         )
-        if outcome.ok:
-            if delivery.chat_ids and delivery.message_id is not None and self._chats is not None:
-                self._chats.pushed(delivery.chat_ids, delivery.message_id)
-            return
-        await self._give_up(delivery, attempts, outcome)
+        if not outcome.ok:
+            await self._give_up(delivery, attempts, outcome)
+        return outcome.ok
 
     async def _give_up(self, delivery: _Delivery, attempts: int, outcome: PostOutcome) -> None:
         endpoint = self._endpoints.get(delivery.principal)

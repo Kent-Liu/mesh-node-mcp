@@ -263,14 +263,12 @@ class MessageService:
         delivery: Delivery = "sent"
         error_reason: str | None = None
         if wait_for_ack:
-            delivery, error_reason = await self._acks.wait_for_ack(
+            delivery, error_reason = await self.settle_delivery(
                 gateway,
+                message_id,
                 packet_id,
                 destination_num=plan.destination_num,
                 timeout_seconds=ack_timeout_seconds,
-            )
-            await self._database.run(
-                lambda conn: update_delivery(conn, message_id, delivery, error_reason)
             )
 
         await self._audit.record(
@@ -292,6 +290,27 @@ class MessageService:
             delivery=delivery,
             error_reason=error_reason,
         )
+
+    async def settle_delivery(
+        self,
+        gateway: str,
+        message_id: int,
+        packet_id: int,
+        *,
+        destination_num: int,
+        timeout_seconds: float,
+    ) -> tuple[Delivery, str | None]:
+        """Wait for a sent message's acknowledgement and record the outcome."""
+        delivery, error_reason = await self._acks.wait_for_ack(
+            gateway,
+            packet_id,
+            destination_num=destination_num,
+            timeout_seconds=timeout_seconds,
+        )
+        await self._database.run(
+            lambda conn: update_delivery(conn, message_id, delivery, error_reason)
+        )
+        return delivery, error_reason
 
     async def list_messages(
         self,

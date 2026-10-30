@@ -7,6 +7,7 @@ from mesh_node_mcp.config import SafetyConfig
 from mesh_node_mcp.mcp.tools import (
     backups,
     channels,
+    chat,
     config,
     device,
     diagnostics,
@@ -54,6 +55,7 @@ def create_mcp_server(services: Services, safety: SafetyConfig | None = None) ->
     diagnostics.register(tools, services.diagnostics)
     watch.register(tools, services.watch)
     webhooks.register(tools, services.webhooks)
+    chat.register(tools, services.chat)
     settings.register(tools, services.settings)
     security.register(tools, services.keys)
     backups.register(tools, services.backups)

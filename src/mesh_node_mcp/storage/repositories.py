@@ -103,6 +103,51 @@ def query_messages(conn: sqlite3.Connection, query: MessageQuery) -> list[Messag
     return [_message_from_row(row) for row in rows]
 
 
+def latest_message_id(conn: sqlite3.Connection) -> int:
+    row = conn.execute("SELECT MAX(id) FROM messages").fetchone()
+    return int(row[0] or 0)
+
+
+@dataclass(frozen=True, slots=True)
+class ConversationQuery:
+    """Messages of one conversation: a channel's broadcasts, or the direct
+    messages between the gateway (own_num) and one node (peer_num)."""
+
+    gateway_id: str
+    broadcast_num: int
+    channel_index: int | None = None
+    own_num: int | None = None
+    peer_num: int | None = None
+    after_id: int = 0
+    include_outgoing: bool = False
+    limit: int = 50
+    newest_first: bool = False
+
+
+def query_conversation(conn: sqlite3.Connection, query: ConversationQuery) -> list[MessageRecord]:
+    clauses = ["gateway_id = ?", "id > ?"]
+    params: list[Any] = [query.gateway_id, query.after_id]
+    if query.peer_num is None:
+        clauses.append("to_num = ? AND channel_index = ?")
+        params.extend([query.broadcast_num, query.channel_index])
+        if not query.include_outgoing:
+            clauses.append("direction = 'in'")
+    else:
+        incoming = "(direction = 'in' AND from_num = ? AND to_num = ?)"
+        params.extend([query.peer_num, query.own_num])
+        if query.include_outgoing:
+            clauses.append(f"({incoming} OR (direction = 'out' AND to_num = ?))")
+            params.append(query.peer_num)
+        else:
+            clauses.append(incoming)
+    order = "DESC" if query.newest_first else "ASC"
+    rows = conn.execute(
+        f"SELECT * FROM messages WHERE {' AND '.join(clauses)} ORDER BY id {order} LIMIT ?",
+        [*params, query.limit],
+    ).fetchall()
+    return [_message_from_row(row) for row in rows]
+
+
 def delete_messages_before(conn: sqlite3.Connection, cutoff: int) -> int:
     return conn.execute("DELETE FROM messages WHERE time < ?", (cutoff,)).rowcount
 

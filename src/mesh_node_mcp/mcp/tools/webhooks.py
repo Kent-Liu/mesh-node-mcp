@@ -49,7 +49,7 @@ audit log (host only).
 
 WEBHOOK_REMOVE_DESCRIPTION = """\
 Remove the webhook endpoint of the token making this call, together with all
-of its subscriptions.
+of its subscriptions. Chats that were pushed to it switch to chat_wait.
 
 Risk: write. Changes where this service sends notifications; recorded in the
 audit log.
@@ -80,8 +80,8 @@ audit log.
 WEBHOOK_STATUS_DESCRIPTION = """\
 Show this token's webhook setup: the endpoint, every subscription with its
 channel or node name, how the most recent notification went, how many
-notifications in a row have failed. Use this when the user asks what they are
-subscribed to.
+notifications in a row have failed, and which open chats are pushed to the
+endpoint. Use this when the user asks what they are subscribed to.
 
 A failing endpoint is not disabled; it stays subscribed and is flagged here.
 webhook_failures lists the notifications that were given up on.

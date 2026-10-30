@@ -4,6 +4,7 @@ from mesh_node_mcp.config import ConfigError, SafetyConfig
 from mesh_node_mcp.mcp.tools import (
     backups,
     channels,
+    chat,
     config,
     device,
     diagnostics,
@@ -28,6 +29,7 @@ ALL_SPECS: tuple[ToolSpec, ...] = (
     *diagnostics.SPECS,
     *watch.SPECS,
     *webhooks.SPECS,
+    *chat.SPECS,
     *settings.SPECS,
     *security.SPECS,
     *backups.SPECS,

@@ -21,6 +21,7 @@ from mesh_node_mcp.services.audit import AuditLog
 from mesh_node_mcp.services.backups import BackupService
 from mesh_node_mcp.services.channel_admin import ChannelAdminService
 from mesh_node_mcp.services.channels import ChannelService
+from mesh_node_mcp.services.chat import ChatService
 from mesh_node_mcp.services.device_actions import DeviceActionService
 from mesh_node_mcp.services.diagnostics import DiagnosticsService
 from mesh_node_mcp.services.discovery import DiscoveryService
@@ -98,10 +99,16 @@ async def serve(config: AppConfig) -> None:
         principals=frozenset(token.name for token in config.auth.tokens),
         failure_retention_days=config.storage.webhook_failure_retention_days,
     )
+    messages = MessageService(manager, manager, database, responses, limiter, audit)
+    chat = ChatService(manager, manager, database, messages, webhooks)
+    webhooks.attach_chats(chat)
+    # Chat first: it marks the messages its webhook chats are waiting for, which
+    # the webhook dispatcher then looks up.
+    feed.add_listener(chat.on_message)
     feed.add_listener(webhooks.on_message)
     services = Services(
         gateways=GatewayService(manager),
-        gateway_admin=GatewayAdminService(manager, database, runner, [watch, webhooks]),
+        gateway_admin=GatewayAdminService(manager, database, runner, [watch, webhooks, chat]),
         nodes=NodeService(manager),
         channels=ChannelService(manager),
         channel_admin=ChannelAdminService(manager, runner, admin, audit),
@@ -110,11 +117,12 @@ async def serve(config: AppConfig) -> None:
         keys=SecurityKeyService(manager, runner, admin),
         backups=BackupService(manager, manager, runner, admin, database, audit),
         device=DeviceActionService(manager, manager, runner, admin),
-        messages=MessageService(manager, manager, database, responses, limiter, audit),
+        messages=messages,
         diagnostics=DiagnosticsService(manager, manager, responses, limiter, audit),
         discovery=DiscoveryService(config.discovery, manager, audit),
         watch=watch,
         webhooks=webhooks,
+        chat=chat,
     )
     await services.gateway_admin.restore()
     await services.watch.restore()
@@ -144,6 +152,7 @@ async def serve(config: AppConfig) -> None:
             tg.start_soon(recorder.run)
             tg.start_soon(samples.run)
             tg.start_soon(webhooks.run)
+            tg.start_soon(chat.run)
             tg.start_soon(retention_loop, database, config.storage)
             tg.start_soon(manager.run)
             await server.serve()

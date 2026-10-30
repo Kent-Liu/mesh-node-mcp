@@ -42,6 +42,7 @@ from mesh_node_mcp.services.audit import AuditLog
 from mesh_node_mcp.services.backups import BackupService
 from mesh_node_mcp.services.channel_admin import ChannelAdminService
 from mesh_node_mcp.services.channels import ChannelService
+from mesh_node_mcp.services.chat import ChatService
 from mesh_node_mcp.services.device_actions import DeviceActionService
 from mesh_node_mcp.services.diagnostics import DiagnosticsService
 from mesh_node_mcp.services.discovery import DiscoveryService
@@ -604,13 +605,15 @@ def make_fixture(
         retention_days=DEFAULT_WATCH_RETENTION_DAYS,
     )
     webhooks = make_webhook_service(caller, statuses, fixture.database)
+    chat = ChatService(caller, source, fixture.database, fixture.service, webhooks)
+    webhooks.attach_chats(chat)
     services = Services(
         gateways=GatewayService(source),
         gateway_admin=GatewayAdminService(
             GatewayManager(minimal_config(), interface_factory=FakeFactory()),
             fixture.database,
             fixture.runner,
-            [watch, webhooks],
+            [watch, webhooks, chat],
         ),
         nodes=NodeService(caller),
         channels=ChannelService(caller),
@@ -634,6 +637,7 @@ def make_fixture(
         discovery=DiscoveryService(DiscoveryConfig(), source, AuditLog(fixture.database)),
         watch=watch,
         webhooks=webhooks,
+        chat=chat,
     )
     return services, fixture
 
