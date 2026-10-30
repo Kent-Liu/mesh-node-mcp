@@ -150,6 +150,7 @@ async def serve(config: AppConfig) -> None:
         async with anyio.create_task_group() as tg:
             tg.start_soon(heartbeat_loop, health_file_path())
             tg.start_soon(recorder.run)
+            tg.start_soon(messages.run)
             tg.start_soon(samples.run)
             tg.start_soon(webhooks.run)
             tg.start_soon(chat.run)

@@ -477,6 +477,7 @@ def make_message_service(
     *,
     rate_limit: RateLimitConfig | None = None,
     database: Database | None = None,
+    late_ack_seconds: float = 300.0,
 ) -> MessageFixture:
     if database is None:
         database = Database(IN_MEMORY)
@@ -485,7 +486,9 @@ def make_message_service(
     limiter = MeshRateLimiter(rate_limit or RateLimitConfig(burst=100, per_minute=100))
     audit = AuditLog(database)
     source = StaticStatusSource(statuses)
-    service = MessageService(caller, source, database, acks, limiter, audit)
+    service = MessageService(
+        caller, source, database, acks, limiter, audit, late_ack_seconds=late_ack_seconds
+    )
     diagnostics = DiagnosticsService(caller, source, acks, limiter, audit)
     runner = OperationRunner(source, ConfirmationStore(120), audit)
     admin = AdminSender(caller, acks)

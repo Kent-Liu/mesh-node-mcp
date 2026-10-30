@@ -47,6 +47,9 @@ TOPIC_TEXT = "meshtastic.receive.text"
 MAX_TEXT_BYTES = 150
 SEND_TIMEOUT_SECONDS = 15.0
 RECORDER_BUFFER = 1000
+# An acknowledgement over several hops can take longer than a caller waits; one
+# arriving within this long of sending still updates the message's delivery.
+LATE_ACK_SECONDS = 300.0
 
 
 DELIVERY_DESCRIPTION = (
@@ -181,6 +184,16 @@ def incoming_record(
 
 
 @dataclass(frozen=True, slots=True)
+class _Unsettled:
+    gateway_id: str
+    message_id: int
+    packet_id: int
+    destination_num: int
+    delivery: Delivery
+    deadline: float
+
+
+@dataclass(frozen=True, slots=True)
 class _SendPlan:
     own_num: int
     destination_num: int
@@ -196,6 +209,8 @@ class MessageService:
         acks: ResponseTracker,
         limiter: MeshRateLimiter,
         audit: AuditLog,
+        *,
+        late_ack_seconds: float = LATE_ACK_SECONDS,
     ) -> None:
         self._caller = caller
         self._statuses = statuses
@@ -203,6 +218,10 @@ class MessageService:
         self._acks = acks
         self._limiter = limiter
         self._audit = audit
+        self._late_ack = late_ack_seconds
+        self._send_unsettled, self._unsettled = anyio.create_memory_object_stream[_Unsettled](
+            RECORDER_BUFFER
+        )
 
     async def send(
         self,
@@ -301,18 +320,57 @@ class MessageService:
         *,
         destination_num: int,
         timeout_seconds: float,
+        on_heard: Callable[[], None] | None = None,
     ) -> tuple[Delivery, str | None]:
-        """Wait for a sent message's acknowledgement and record the outcome."""
+        """Wait for a sent message's acknowledgement and record the outcome.
+
+        An outcome that can still change (no_ack, or a direct message only
+        relayed so far) is watched further in the background, see run().
+        """
+        deadline = time.monotonic() + self._late_ack
         delivery, error_reason = await self._acks.wait_for_ack(
             gateway,
             packet_id,
             destination_num=destination_num,
             timeout_seconds=timeout_seconds,
+            on_heard=on_heard,
         )
         await self._database.run(
             lambda conn: update_delivery(conn, message_id, delivery, error_reason)
         )
+        if delivery == "no_ack" or (delivery == "relayed" and destination_num != BROADCAST_NUM):
+            unsettled = _Unsettled(
+                gateway, message_id, packet_id, destination_num, delivery, deadline
+            )
+            try:
+                self._send_unsettled.send_nowait(unsettled)
+            except anyio.WouldBlock:
+                logger.warning("not watching for a late acknowledgement of message %s", message_id)
         return delivery, error_reason
+
+    async def run(self) -> None:
+        """Records acknowledgements that arrive after their sender stopped waiting."""
+        async with self._unsettled, anyio.create_task_group() as tg:
+            async for unsettled in self._unsettled:
+                tg.start_soon(self._record_late_ack, unsettled)
+
+    async def _record_late_ack(self, unsettled: _Unsettled) -> None:
+        remaining = unsettled.deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        try:
+            delivery, error_reason = await self._acks.wait_for_ack(
+                unsettled.gateway_id,
+                unsettled.packet_id,
+                destination_num=unsettled.destination_num,
+                timeout_seconds=remaining,
+            )
+            if delivery != unsettled.delivery:
+                await self._database.run(
+                    lambda conn: update_delivery(conn, unsettled.message_id, delivery, error_reason)
+                )
+        except Exception:
+            logger.exception("failed to record a late acknowledgement of %s", unsettled.message_id)
 
     async def list_messages(
         self,

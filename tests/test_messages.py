@@ -1,3 +1,4 @@
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import anyio
@@ -153,6 +154,50 @@ def test_nak_reports_failure() -> None:
     result = send(fx, to="!0000a001")
     assert (result.delivery, result.error_reason) == ("failed", "MAX_RETRANSMIT")
     assert audit(fx)[0]["outcome"] == "failure"
+
+
+def run_with_late_acks[T](fx: MessageFixture, scenario: Callable[[], Awaitable[T]]) -> T:
+    async def main() -> T:
+        results: list[T] = []
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(fx.service.run)
+            results.append(await scenario())
+            tg.cancel_scope.cancel()
+        return results[0]
+
+    return anyio.run(main)
+
+
+def test_acknowledgement_after_the_wait_still_updates_the_record() -> None:
+    # Over several hops an acknowledgement can take longer than the caller waits.
+    iface = FakeInterface()
+    fx = fixture(iface, late_ack_seconds=5)
+
+    async def scenario() -> tuple[SendResult, list[str | None]]:
+        result = await fx.service.send("gw", "direct", to="!0000a001", ack_timeout_seconds=0.1)
+        fx.acks.on_event(routing_event(result.packet_id, RELAY))
+        await anyio.sleep(0.1)
+        listed = await fx.service.list_messages("gw")
+        return result, [m.delivery for m in listed.messages]
+
+    result, deliveries = run_with_late_acks(fx, scenario)
+    assert result.delivery == "no_ack"
+    assert deliveries == ["delivered"]
+
+
+def test_late_acknowledgement_is_not_awaited_forever() -> None:
+    iface = FakeInterface()
+    fx = fixture(iface, late_ack_seconds=0.2)
+
+    async def scenario() -> list[str | None]:
+        result = await fx.service.send("gw", "direct", to="!0000a001", ack_timeout_seconds=0.1)
+        await anyio.sleep(0.3)
+        fx.acks.on_event(routing_event(result.packet_id, RELAY))
+        await anyio.sleep(0.1)
+        listed = await fx.service.list_messages("gw")
+        return [m.delivery for m in listed.messages]
+
+    assert run_with_late_acks(fx, scenario) == ["no_ack"]
 
 
 def test_no_ack_and_no_wait() -> None:

@@ -76,23 +76,35 @@ class ResponseTracker:
             waiter.set()
 
     async def wait_for_ack(
-        self, gateway_id: str, packet_id: int, *, destination_num: int, timeout_seconds: float
+        self,
+        gateway_id: str,
+        packet_id: int,
+        *,
+        destination_num: int,
+        timeout_seconds: float,
+        on_heard: Callable[[], None] | None = None,
     ) -> tuple[Delivery, str | None]:
         """Resolve the delivery state of a packet sent with wantAck.
 
         A successful routing reply from anyone but the destination only means a
         neighbour was heard rebroadcasting it (an implicit ACK); for a broadcast
         that is the final state, for a direct message it keeps waiting for the
-        destination.
+        destination. `on_heard` is called once, on the first routing reply of
+        any kind.
         """
         broadcast = destination_num == BROADCAST_NUM
         relayed = False
+        heard = False
 
         def evaluate(replies: list[Reply]) -> tuple[Delivery, str | None] | None:
-            nonlocal relayed
+            nonlocal relayed, heard
             for reply in replies:
                 if reply.topic != TOPIC_ROUTING:
                     continue
+                if not heard:
+                    heard = True
+                    if on_heard is not None:
+                        on_heard()
                 if reply.routing_error is not None:
                     return "failed", reply.routing_error
                 if not broadcast and reply.from_num == destination_num:

@@ -15,6 +15,7 @@ from mesh_node_mcp.mcp.tools.common import (
 )
 from mesh_node_mcp.safety.risk import Risk
 from mesh_node_mcp.services.messages import (
+    LATE_ACK_SECONDS,
     MAX_TEXT_BYTES,
     MessageListResult,
     MessageService,
@@ -28,6 +29,10 @@ direct message to one node.
 Text is limited to {MAX_TEXT_BYTES} bytes of UTF-8 (CJK characters and emoji use
 3-4 bytes each). By default the tool waits for an acknowledgement and reports
 `delivery`; for broadcasts the best available confirmation is `relayed`.
+`no_ack`, or `relayed` for a direct message, is not final: over several hops an
+acknowledgement can take longer than the wait, and one arriving within
+{LATE_ACK_SECONDS / 60:.0f} minutes of sending still updates the delivery that
+message_list shows.
 
 Risk: write. Transmits on the mesh and uses shared airtime; transmissions are
 rate limited per gateway and refused on read-only gateways. Every call is
