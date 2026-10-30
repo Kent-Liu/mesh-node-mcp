@@ -26,7 +26,7 @@ from mesh_node_mcp.services.diagnostics import DiagnosticsService
 from mesh_node_mcp.services.discovery import DiscoveryService
 from mesh_node_mcp.services.gateway_admin import GatewayAdminService
 from mesh_node_mcp.services.gateways import GatewayService
-from mesh_node_mcp.services.messages import MessageRecorder, MessageService
+from mesh_node_mcp.services.messages import MessageFeed, MessageRecorder, MessageService
 from mesh_node_mcp.services.node_config import NodeConfigService
 from mesh_node_mcp.services.node_settings import NodeSettingsService
 from mesh_node_mcp.services.nodes import NodeService
@@ -35,8 +35,14 @@ from mesh_node_mcp.services.registry import Services
 from mesh_node_mcp.services.responses import ResponseTracker
 from mesh_node_mcp.services.security_keys import SecurityKeyService
 from mesh_node_mcp.services.watch import SampleRecorder, WatchService, WatchSet
+from mesh_node_mcp.services.webhook_transport import WebhookSender
+from mesh_node_mcp.services.webhooks import WebhookService
 from mesh_node_mcp.storage.database import Database
-from mesh_node_mcp.storage.repositories import delete_messages_before, delete_samples_before
+from mesh_node_mcp.storage.repositories import (
+    delete_messages_before,
+    delete_samples_before,
+    delete_webhook_failures_before,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +66,8 @@ async def serve(config: AppConfig) -> None:
     database = Database(config.storage.path)
     database.open()
     manager = GatewayManager(config)
-    recorder = MessageRecorder(database)
+    feed = MessageFeed()
+    recorder = MessageRecorder(database, feed)
     responses = ResponseTracker()
     manager.add_listener(recorder.on_event)
     manager.add_listener(responses.on_event)
@@ -82,9 +89,19 @@ async def serve(config: AppConfig) -> None:
     )
     samples = SampleRecorder(database, watched)
     manager.add_listener(samples.on_event)
+    webhooks = WebhookService(
+        manager,
+        manager,
+        database,
+        audit,
+        WebhookSender(allow_private=config.webhooks.allow_private_targets),
+        principals=frozenset(token.name for token in config.auth.tokens),
+        failure_retention_days=config.storage.webhook_failure_retention_days,
+    )
+    feed.add_listener(webhooks.on_message)
     services = Services(
         gateways=GatewayService(manager),
-        gateway_admin=GatewayAdminService(manager, database, runner, watch),
+        gateway_admin=GatewayAdminService(manager, database, runner, [watch, webhooks]),
         nodes=NodeService(manager),
         channels=ChannelService(manager),
         channel_admin=ChannelAdminService(manager, runner, admin, audit),
@@ -97,9 +114,11 @@ async def serve(config: AppConfig) -> None:
         diagnostics=DiagnosticsService(manager, manager, responses, limiter, audit),
         discovery=DiscoveryService(config.discovery, manager, audit),
         watch=watch,
+        webhooks=webhooks,
     )
     await services.gateway_admin.restore()
     await services.watch.restore()
+    await services.webhooks.restore()
     mcp_server = create_mcp_server(services, config.safety)
     app = build_asgi_app(config, mcp_server)
     uvicorn_config = uvicorn.Config(
@@ -124,6 +143,7 @@ async def serve(config: AppConfig) -> None:
             tg.start_soon(heartbeat_loop, health_file_path())
             tg.start_soon(recorder.run)
             tg.start_soon(samples.run)
+            tg.start_soon(webhooks.run)
             tg.start_soon(retention_loop, database, config.storage)
             tg.start_soon(manager.run)
             await server.serve()
@@ -138,6 +158,11 @@ async def retention_loop(database: Database, storage: StorageConfig) -> None:
         for what, days, prune in (
             ("messages", storage.message_retention_days, delete_messages_before),
             ("samples", storage.watch_retention_days, delete_samples_before),
+            (
+                "webhook failures",
+                storage.webhook_failure_retention_days,
+                delete_webhook_failures_before,
+            ),
         ):
             cutoff = now - days * 86400
             removed = await database.run(lambda conn, c=cutoff, p=prune: p(conn, c))

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
@@ -62,7 +63,9 @@ class GatewayRegistry(Protocol):
     def start_gateway(self, gateway_id: str) -> bool: ...
 
 
-class WatchCleanup(Protocol):
+class GatewayCleanup(Protocol):
+    """State that belongs to a gateway and goes when the gateway is removed."""
+
     async def forget_gateway(self, gateway_id: str) -> None: ...
 
 
@@ -72,12 +75,12 @@ class GatewayAdminService:
         registry: GatewayRegistry,
         database: Database,
         runner: OperationRunner,
-        watch: WatchCleanup | None = None,
+        cleanups: Sequence[GatewayCleanup] = (),
     ) -> None:
         self._registry = registry
         self._database = database
         self._runner = runner
-        self._watch = watch
+        self._cleanups = tuple(cleanups)
 
     async def restore(self) -> None:
         """Register the stored gateways and the stops made before this process started."""
@@ -190,8 +193,8 @@ class GatewayAdminService:
                 delete_gateway_stop(conn, gateway_id)
 
             await self._database.run(forget)
-            if self._watch is not None:
-                await self._watch.forget_gateway(gateway_id)
+            for cleanup in self._cleanups:
+                await cleanup.forget_gateway(gateway_id)
             return None
 
         return await self._runner.run(

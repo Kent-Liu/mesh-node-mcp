@@ -138,4 +138,55 @@ CREATE INDEX node_samples_by_node ON node_samples (gateway_id, node_num, time);
 CREATE INDEX node_samples_by_time ON node_samples (time);
 """
 
-MIGRATIONS: tuple[str, ...] = (_V1, _V2, _V3, _V4, _V5)
+_V6 = """
+-- One webhook endpoint per token (E-1). The secret signs every notification,
+-- so it has to be kept as is; no tool returns it.
+CREATE TABLE webhook_endpoints (
+    principal             TEXT    PRIMARY KEY,
+    url                   TEXT    NOT NULL,
+    secret                TEXT    NOT NULL,
+    created_at            INTEGER NOT NULL,
+    updated_at            INTEGER NOT NULL,
+    last_attempt_at       INTEGER,
+    last_success_at       INTEGER,
+    last_status           INTEGER,
+    last_error            TEXT,
+    consecutive_failures  INTEGER NOT NULL DEFAULT 0
+);
+
+-- A channel subscription has channel_index; a direct message subscription has
+-- none and may be limited to one sender with from_num.
+CREATE TABLE webhook_subscriptions (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    principal      TEXT    NOT NULL REFERENCES webhook_endpoints (principal) ON DELETE CASCADE,
+    gateway_id     TEXT    NOT NULL,
+    kind           TEXT    NOT NULL CHECK (kind IN ('channel', 'direct')),
+    channel_index  INTEGER,
+    from_num       INTEGER,
+    created_at     INTEGER NOT NULL
+);
+
+CREATE UNIQUE INDEX webhook_subscriptions_unique ON webhook_subscriptions (
+    principal, gateway_id, kind, IFNULL(channel_index, -1), IFNULL(from_num, -1)
+);
+
+-- Notifications given up on (E-9). Not tied to the endpoint: the log stays
+-- readable after the endpoint is removed, until it expires.
+CREATE TABLE webhook_failures (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    principal    TEXT    NOT NULL,
+    time         INTEGER NOT NULL,
+    event        TEXT    NOT NULL,
+    delivery_id  TEXT    NOT NULL,
+    gateway_id   TEXT,
+    message_id   INTEGER,
+    host         TEXT    NOT NULL,
+    attempts     INTEGER NOT NULL,
+    status       INTEGER,
+    error        TEXT
+);
+
+CREATE INDEX webhook_failures_by_principal ON webhook_failures (principal, time);
+"""
+
+MIGRATIONS: tuple[str, ...] = (_V1, _V2, _V3, _V4, _V5, _V6)

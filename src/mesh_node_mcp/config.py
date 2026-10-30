@@ -116,16 +116,28 @@ class DiscoveryConfig(_Model):
     connect_timeout_seconds: float = Field(default=1.5, gt=0, le=30)
 
 
+class WebhooksConfig(_Model):
+    # Any authenticated token can register a webhook URL, including one used from
+    # outside the local network, so by default the service refuses to post to
+    # private, loopback and link-local addresses. Turning this on is meant for
+    # local development; https stays mandatory either way.
+    allow_private_targets: bool = False
+
+
 DEFAULT_MESSAGE_RETENTION_DAYS = 30
 # Watched nodes are kept longer than messages: the point of the watch list is
 # trends over weeks (W-3).
 DEFAULT_WATCH_RETENTION_DAYS = 90
+DEFAULT_WEBHOOK_FAILURE_RETENTION_DAYS = 7
 
 
 class StorageConfig(_Model):
     path: Path = Path("/data/mesh-node-mcp.db")
     message_retention_days: int = Field(default=DEFAULT_MESSAGE_RETENTION_DAYS, ge=1)
     watch_retention_days: int = Field(default=DEFAULT_WATCH_RETENTION_DAYS, ge=1)
+    webhook_failure_retention_days: int = Field(
+        default=DEFAULT_WEBHOOK_FAILURE_RETENTION_DAYS, ge=1
+    )
 
 
 class LoggingConfig(_Model):
@@ -139,6 +151,7 @@ class AppConfig(_Model):
     gateways: list[GatewayConfig] = Field(default_factory=list)
     safety: SafetyConfig = Field(default_factory=SafetyConfig)
     discovery: DiscoveryConfig = Field(default_factory=DiscoveryConfig)
+    webhooks: WebhooksConfig = Field(default_factory=WebhooksConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
 

@@ -24,6 +24,7 @@ from mesh_node_mcp.services.access import (
     lookup_status,
 )
 from mesh_node_mcp.services.audit import AuditLog
+from mesh_node_mcp.services.channels import read_channels
 from mesh_node_mcp.services.nodes import resolve_node, snapshot_nodes
 from mesh_node_mcp.services.responses import BROADCAST_NUM, Delivery, ResponseTracker
 from mesh_node_mcp.storage.database import Database
@@ -375,6 +376,44 @@ def resolve_node_num(nodes: dict[str, dict[str, Any]], ref: str) -> int:
     if text.isdigit():
         return int(text)
     return int(resolve_node(nodes, ref)["num"])
+
+
+@dataclass(frozen=True, slots=True)
+class MessageContext:
+    """What a gateway knows that turns a stored message into something readable."""
+
+    own_num: int
+    nodes: dict[str, dict[str, Any]]
+    channel_names: dict[int, str]
+
+    @property
+    def names(self) -> dict[int, str | None]:
+        return {
+            int(node["num"]): (node.get("user") or {}).get("longName")
+            for node in self.nodes.values()
+            if "num" in node
+        }
+
+
+def read_message_context(interface: MeshInterfaceLike) -> MessageContext:
+    nodes, own_num = snapshot_nodes(interface)
+    channels = {
+        channel.index: channel.display_name
+        for channel in read_channels(interface)
+        if channel.role != "DISABLED"
+    }
+    return MessageContext(own_num=own_num, nodes=nodes, channel_names=channels)
+
+
+def is_direct_to(record: MessageRecord, own_num: int | None) -> bool:
+    """Whether a received message was addressed to the gateway itself.
+
+    When the gateway's node number cannot be read, anything not broadcast is
+    taken as direct.
+    """
+    if own_num is None:
+        return record.to_num != BROADCAST_NUM
+    return record.to_num == own_num
 
 
 def message_item(record: MessageRecord, names: dict[int, str | None]) -> MessageItem:

@@ -505,3 +505,238 @@ def count_samples(conn: sqlite3.Connection, query: SampleQuery) -> int:
     where, params = _sample_filter(query)
     row = conn.execute(f"SELECT COUNT(*) FROM node_samples WHERE {where}", params).fetchone()
     return int(row[0])
+
+
+@dataclass(frozen=True, slots=True)
+class WebhookEndpoint:
+    principal: str
+    url: str
+    secret: str
+    created_at: int
+    updated_at: int
+    last_attempt_at: int | None = None
+    last_success_at: int | None = None
+    last_status: int | None = None
+    last_error: str | None = None
+    consecutive_failures: int = 0
+
+
+def upsert_webhook_endpoint(
+    conn: sqlite3.Connection, principal: str, url: str, secret: str, *, at: int
+) -> bool:
+    """Store a token's endpoint; True when it replaced an existing one.
+
+    Replacing keeps the subscriptions and starts the delivery record afresh.
+    """
+    existed = (
+        conn.execute("SELECT 1 FROM webhook_endpoints WHERE principal = ?", (principal,)).fetchone()
+        is not None
+    )
+    conn.execute(
+        """
+        INSERT INTO webhook_endpoints (principal, url, secret, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT (principal) DO UPDATE SET
+            url = excluded.url,
+            secret = excluded.secret,
+            updated_at = excluded.updated_at,
+            last_attempt_at = NULL,
+            last_success_at = NULL,
+            last_status = NULL,
+            last_error = NULL,
+            consecutive_failures = 0
+        """,
+        (principal, url, secret, at, at),
+    )
+    return existed
+
+
+def delete_webhook_endpoint(conn: sqlite3.Connection, principal: str) -> int | None:
+    """Remove a token's endpoint and its subscriptions; None if it had no endpoint."""
+    row = conn.execute(
+        "SELECT COUNT(*) FROM webhook_subscriptions WHERE principal = ?", (principal,)
+    ).fetchone()
+    deleted = conn.execute(
+        "DELETE FROM webhook_endpoints WHERE principal = ?", (principal,)
+    ).rowcount
+    return int(row[0]) if deleted else None
+
+
+def list_webhook_endpoints(conn: sqlite3.Connection) -> list[WebhookEndpoint]:
+    rows = conn.execute("SELECT * FROM webhook_endpoints ORDER BY principal").fetchall()
+    return [WebhookEndpoint(**dict(row)) for row in rows]
+
+
+def get_webhook_endpoint(conn: sqlite3.Connection, principal: str) -> WebhookEndpoint | None:
+    row = conn.execute(
+        "SELECT * FROM webhook_endpoints WHERE principal = ?", (principal,)
+    ).fetchone()
+    return WebhookEndpoint(**dict(row)) if row else None
+
+
+def record_webhook_result(
+    conn: sqlite3.Connection,
+    principal: str,
+    url: str,
+    *,
+    at: int,
+    ok: bool,
+    status: int | None,
+    error: str | None,
+) -> None:
+    """Note the outcome of one notification, unless the endpoint changed meanwhile."""
+    if ok:
+        conn.execute(
+            """
+            UPDATE webhook_endpoints SET last_attempt_at = ?, last_success_at = ?,
+                last_status = ?, last_error = NULL, consecutive_failures = 0
+            WHERE principal = ? AND url = ?
+            """,
+            (at, at, status, principal, url),
+        )
+    else:
+        conn.execute(
+            """
+            UPDATE webhook_endpoints SET last_attempt_at = ?, last_status = ?,
+                last_error = ?, consecutive_failures = consecutive_failures + 1
+            WHERE principal = ? AND url = ?
+            """,
+            (at, status, error, principal, url),
+        )
+
+
+type SubscriptionKind = Literal["channel", "direct"]
+
+
+@dataclass(frozen=True, slots=True)
+class WebhookSubscription:
+    id: int
+    principal: str
+    gateway_id: str
+    kind: SubscriptionKind
+    channel_index: int | None
+    from_num: int | None
+    created_at: int
+
+
+def insert_webhook_subscription(
+    conn: sqlite3.Connection,
+    principal: str,
+    gateway_id: str,
+    kind: SubscriptionKind,
+    channel_index: int | None,
+    from_num: int | None,
+    *,
+    at: int,
+) -> tuple[WebhookSubscription, bool]:
+    """Add a subscription; returns it and whether it is new rather than already present."""
+    cursor = conn.execute(
+        """
+        INSERT OR IGNORE INTO webhook_subscriptions
+            (principal, gateway_id, kind, channel_index, from_num, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (principal, gateway_id, kind, channel_index, from_num, at),
+    )
+    row = conn.execute(
+        """
+        SELECT * FROM webhook_subscriptions
+        WHERE principal = ? AND gateway_id = ? AND kind = ?
+            AND channel_index IS ? AND from_num IS ?
+        """,
+        (principal, gateway_id, kind, channel_index, from_num),
+    ).fetchone()
+    return WebhookSubscription(**dict(row)), cursor.rowcount == 1
+
+
+def delete_webhook_subscription(
+    conn: sqlite3.Connection, principal: str, subscription_id: int
+) -> WebhookSubscription | None:
+    row = conn.execute(
+        "SELECT * FROM webhook_subscriptions WHERE id = ? AND principal = ?",
+        (subscription_id, principal),
+    ).fetchone()
+    if row is None:
+        return None
+    conn.execute("DELETE FROM webhook_subscriptions WHERE id = ?", (subscription_id,))
+    return WebhookSubscription(**dict(row))
+
+
+def delete_gateway_subscriptions(conn: sqlite3.Connection, gateway_id: str) -> int:
+    return conn.execute(
+        "DELETE FROM webhook_subscriptions WHERE gateway_id = ?", (gateway_id,)
+    ).rowcount
+
+
+def list_webhook_subscriptions(
+    conn: sqlite3.Connection, principal: str | None = None
+) -> list[WebhookSubscription]:
+    sql = "SELECT * FROM webhook_subscriptions"
+    params: list[Any] = []
+    if principal is not None:
+        sql += " WHERE principal = ?"
+        params.append(principal)
+    rows = conn.execute(sql + " ORDER BY id", params).fetchall()
+    return [WebhookSubscription(**dict(row)) for row in rows]
+
+
+def count_webhook_subscriptions(conn: sqlite3.Connection, principal: str) -> int:
+    row = conn.execute(
+        "SELECT COUNT(*) FROM webhook_subscriptions WHERE principal = ?", (principal,)
+    ).fetchone()
+    return int(row[0])
+
+
+@dataclass(frozen=True, slots=True)
+class WebhookFailure:
+    principal: str
+    time: int
+    event: str
+    delivery_id: str
+    host: str
+    attempts: int
+    gateway_id: str | None = None
+    message_id: int | None = None
+    status: int | None = None
+    error: str | None = None
+    id: int | None = None
+
+
+def insert_webhook_failure(conn: sqlite3.Connection, failure: WebhookFailure) -> None:
+    conn.execute(
+        """
+        INSERT INTO webhook_failures (
+            principal, time, event, delivery_id, gateway_id, message_id,
+            host, attempts, status, error
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            failure.principal,
+            failure.time,
+            failure.event,
+            failure.delivery_id,
+            failure.gateway_id,
+            failure.message_id,
+            failure.host,
+            failure.attempts,
+            failure.status,
+            failure.error,
+        ),
+    )
+
+
+def list_webhook_failures(
+    conn: sqlite3.Connection, principal: str, *, since: int, limit: int
+) -> list[WebhookFailure]:
+    rows = conn.execute(
+        """
+        SELECT * FROM webhook_failures WHERE principal = ? AND time >= ?
+        ORDER BY time DESC, id DESC LIMIT ?
+        """,
+        (principal, since, limit),
+    ).fetchall()
+    return [WebhookFailure(**dict(row)) for row in rows]
+
+
+def delete_webhook_failures_before(conn: sqlite3.Connection, cutoff: int) -> int:
+    return conn.execute("DELETE FROM webhook_failures WHERE time < ?", (cutoff,)).rowcount

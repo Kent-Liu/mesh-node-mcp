@@ -6,6 +6,7 @@ real node (camelCase NodeDB dicts, protobuf config objects).
 
 from __future__ import annotations
 
+import json
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -25,6 +26,7 @@ from pubsub import pub
 
 from mesh_node_mcp.config import (
     DEFAULT_WATCH_RETENTION_DAYS,
+    DEFAULT_WEBHOOK_FAILURE_RETENTION_DAYS,
     AppConfig,
     DiscoveryConfig,
     RateLimitConfig,
@@ -54,6 +56,8 @@ from mesh_node_mcp.services.registry import Services
 from mesh_node_mcp.services.responses import TOPIC_ROUTING, ResponseTracker
 from mesh_node_mcp.services.security_keys import SecurityKeyService, derive_public_key
 from mesh_node_mcp.services.watch import WatchService, WatchSet
+from mesh_node_mcp.services.webhook_transport import PostOutcome, WebhookSender, WebhookTarget
+from mesh_node_mcp.services.webhooks import WebhookService
 from mesh_node_mcp.storage.database import IN_MEMORY, Database
 
 GATEWAY_NUM = 0xA1B2C3D4
@@ -522,6 +526,58 @@ def answer_admin(
     iface.on_send = on_send
 
 
+@dataclass
+class PostedRequest:
+    url: str
+    secret: str
+    event: str
+    delivery_id: str
+    body: dict[str, Any]
+
+
+class FakeWebhookSender(WebhookSender):
+    """Records notifications instead of posting them.
+
+    `respond` decides the outcome of each request when set; otherwise `outcomes`
+    are used in order, and once they run out every request succeeds with 204.
+    """
+
+    def __init__(self, outcomes: list[PostOutcome] | None = None) -> None:
+        super().__init__()
+        self.outcomes = list(outcomes or [])
+        self.respond: Callable[[PostedRequest], PostOutcome] | None = None
+        self.posted: list[PostedRequest] = []
+
+    async def post(
+        self, target: WebhookTarget, secret: str, event: str, delivery_id: str, body: bytes
+    ) -> PostOutcome:
+        request = PostedRequest(target.url, secret, event, delivery_id, json.loads(body))
+        self.posted.append(request)
+        if self.respond is not None:
+            return self.respond(request)
+        return self.outcomes.pop(0) if self.outcomes else PostOutcome(status=204)
+
+
+def make_webhook_service(
+    caller: Any,
+    statuses: list[GatewayStatus],
+    database: Database,
+    sender: FakeWebhookSender | None = None,
+    *,
+    principals: frozenset[str] | None = None,
+) -> WebhookService:
+    return WebhookService(
+        caller,
+        StaticStatusSource(statuses),
+        database,
+        AuditLog(database),
+        sender or FakeWebhookSender(),
+        principals=principals,
+        failure_retention_days=DEFAULT_WEBHOOK_FAILURE_RETENTION_DAYS,
+        retry_delays=(0, 0, 0),
+    )
+
+
 def make_services(
     caller: DirectCaller | None = None, statuses: list[GatewayStatus] | None = None
 ) -> Services:
@@ -547,13 +603,14 @@ def make_fixture(
         WatchSet(),
         retention_days=DEFAULT_WATCH_RETENTION_DAYS,
     )
+    webhooks = make_webhook_service(caller, statuses, fixture.database)
     services = Services(
         gateways=GatewayService(source),
         gateway_admin=GatewayAdminService(
             GatewayManager(minimal_config(), interface_factory=FakeFactory()),
             fixture.database,
             fixture.runner,
-            watch,
+            [watch, webhooks],
         ),
         nodes=NodeService(caller),
         channels=ChannelService(caller),
@@ -576,6 +633,7 @@ def make_fixture(
         diagnostics=fixture.diagnostics,
         discovery=DiscoveryService(DiscoveryConfig(), source, AuditLog(fixture.database)),
         watch=watch,
+        webhooks=webhooks,
     )
     return services, fixture
 

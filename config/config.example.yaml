@@ -45,11 +45,18 @@ discovery:
   scan_concurrency: 64
   connect_timeout_seconds: 1.5
 
+webhooks:
+  # Webhook URLs must be https and resolve to public addresses. Allowing
+  # private addresses is meant for local development only.
+  allow_private_targets: false
+
 storage:
   path: /data/mesh-node-mcp.db
   message_retention_days: 30
   # How long the samples of watched nodes are kept (watch_add, watch_history).
   watch_retention_days: 90
+  # How long failed webhook deliveries are listed by webhook_failures.
+  webhook_failure_retention_days: 7
 
 logging:
   level: INFO
