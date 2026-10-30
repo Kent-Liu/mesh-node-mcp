@@ -64,12 +64,16 @@ MAX_RETURNED = 50
 MAX_PARTS = 5
 DEFAULT_WAIT_SECONDS = 60
 MAX_WAIT_SECONDS = 300
-ACK_TIMEOUT_SECONDS = 30.0
-# A part is sent once the previous one was heard relayed or acknowledged, or
-# after this long. Sent back to back, the next part goes out while neighbours
-# are still relaying the previous one, and LoRa radios cannot listen while they
-# transmit, so it is lost.
+# An acknowledgement over several hops can take tens of seconds.
+ACK_TIMEOUT_SECONDS = 120.0
+# A part is sent once the previous one was heard relayed or acknowledged (at
+# most PART_GAP_SECONDS), and no sooner than PART_INTERVAL_SECONDS after it.
+# LoRa radios cannot listen while they transmit: a part sent back to back is
+# lost while neighbours relay the previous one, and one sent right after the
+# relay is lost while a neighbour sends something of its own, such as a bot
+# answering the previous part.
 PART_GAP_SECONDS = 10.0
+PART_INTERVAL_SECONDS = 8.0
 # Delivery results that end a chat_wait at once; successful ones wait for a
 # message or the timeout, so a send does not cost the agent an extra round trip.
 _UNSUCCESSFUL = frozenset({"failed", "no_ack"})
@@ -208,7 +212,8 @@ class _AckJob:
     message_id: int
     packet_id: int
     destination_num: int
-    settled: anyio.Event = field(default_factory=anyio.Event, compare=False)
+    # Set once the message was heard relayed, acknowledged or refused, or given up on.
+    heard: anyio.Event = field(default_factory=anyio.Event, compare=False)
 
 
 class ChatService:
@@ -223,6 +228,7 @@ class ChatService:
         idle_seconds: float = IDLE_SECONDS,
         ack_timeout_seconds: float = ACK_TIMEOUT_SECONDS,
         part_gap_seconds: float = PART_GAP_SECONDS,
+        part_interval_seconds: float = PART_INTERVAL_SECONDS,
     ) -> None:
         self._caller = caller
         self._statuses = statuses
@@ -232,6 +238,7 @@ class ChatService:
         self._idle_seconds = idle_seconds
         self._ack_timeout = ack_timeout_seconds
         self._part_gap = part_gap_seconds
+        self._part_interval = part_interval_seconds
         self._chats: dict[str, _Chat] = {}
         self._send, self._receive = anyio.create_memory_object_stream[_AckJob](1000)
 
@@ -324,11 +331,10 @@ class ChatService:
         sent: list[SentPart] = []
         unsent: str | None = None
         error: str | None = None
-        settled: anyio.Event | None = None
+        previous: tuple[float, anyio.Event | None] | None = None
         for position, part in enumerate(parts):
-            if settled is not None:
-                with anyio.move_on_after(self._part_gap):
-                    await settled.wait()
+            if previous is not None:
+                await self._pace(*previous)
             try:
                 result = await self._messages.send(
                     chat.gateway_id,
@@ -348,7 +354,8 @@ class ChatService:
                 SentPart(message_id=result.message_id, packet_id=result.packet_id, text=part)
             )
             chat.last_activity = time.monotonic()
-            settled = self._queue_ack(chat, result.message_id, result.packet_id, destination)
+            heard = self._queue_ack(chat, result.message_id, result.packet_id, destination)
+            previous = (chat.last_activity, heard)
         update = await self._collect(chat)
         return ChatSendResult(**update.model_dump(), sent=sent, unsent_text=unsent, error=error)
 
@@ -555,20 +562,26 @@ class ChatService:
     def _queue_ack(
         self, chat: _Chat, message_id: int, packet_id: int, destination: int
     ) -> anyio.Event | None:
-        """Track a sent message's delivery; the event is set once it is known."""
+        """Track a sent message's delivery; the event is set once it was heard."""
         job = _AckJob(chat.id, chat.gateway_id, message_id, packet_id, destination)
         try:
             self._send.send_nowait(job)
         except anyio.WouldBlock:
             logger.warning("chat %s: not tracking delivery of message %s", chat.id, message_id)
             return None
-        return job.settled
+        return job.heard
+
+    async def _pace(self, sent_at: float, heard: anyio.Event | None) -> None:
+        if heard is not None:
+            with anyio.move_on_after(self._part_gap):
+                await heard.wait()
+        await anyio.sleep(max(0.0, sent_at + self._part_interval - time.monotonic()))
 
     async def _settle(self, job: _AckJob) -> None:
         try:
             await self._record_delivery(job)
         finally:
-            job.settled.set()
+            job.heard.set()
 
     async def _record_delivery(self, job: _AckJob) -> None:
         try:
@@ -578,6 +591,7 @@ class ChatService:
                 job.packet_id,
                 destination_num=job.destination_num,
                 timeout_seconds=self._ack_timeout,
+                on_heard=job.heard.set,
             )
         except Exception:
             logger.exception("chat %s: delivery of message %s unknown", job.chat_id, job.message_id)

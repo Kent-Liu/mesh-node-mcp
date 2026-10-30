@@ -14,11 +14,13 @@ from mesh_node_mcp.mcp.tools.common import (
 )
 from mesh_node_mcp.safety.risk import Risk
 from mesh_node_mcp.services.chat import (
+    ACK_TIMEOUT_SECONDS,
     DEFAULT_WAIT_SECONDS,
     IDLE_SECONDS,
     MAX_PARTS,
     MAX_WAIT_SECONDS,
     PART_GAP_SECONDS,
+    PART_INTERVAL_SECONDS,
     ChatListResult,
     ChatSendResult,
     ChatService,
@@ -52,13 +54,15 @@ of UTF-8 is split into several mesh messages (at most {MAX_PARTS}), preferably
 at spaces or punctuation, and each part starts with a marker such as "(1/3) "
 so the receiver can tell when one is missing; `sent` lists each part as sent.
 Each part waits until the
-previous one was heard relayed or acknowledged, at most {PART_GAP_SECONDS:.0f} seconds,
-because a part sent right after another is easily lost on air; a long text
-therefore takes a while. If sending stops part way, for example at the rate
-limit, `unsent_text` holds the rest and `error` says why.
+previous one was heard relayed or acknowledged (at most {PART_GAP_SECONDS:.0f} seconds)
+and at least {PART_INTERVAL_SECONDS:.0f} seconds after it, because a part sent right after
+another is easily lost on air; a long text therefore takes a while. If sending
+stops part way, for example at the rate limit, `unsent_text` holds the rest and
+`error` says why.
 
 The call does not wait for acknowledgements: delivery results of sent messages
-arrive in `deliveries` of later chat_send or chat_wait calls. It also returns
+arrive in `deliveries` of later chat_send or chat_wait calls, which over several
+hops can take up to {ACK_TIMEOUT_SECONDS / 60:.0f} minutes. It also returns
 any messages received since the last call; show them to the user.
 
 Risk: write. Transmits on the mesh and uses shared airtime; rate limited per

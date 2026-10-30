@@ -1,5 +1,6 @@
 """Chat mode: relaying a conversation by long polling or through a webhook."""
 
+import itertools
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -117,6 +118,7 @@ class Setup:
         ack_timeout_seconds: float = 0.3,
         **chat_options: Any,
     ) -> None:
+        chat_options.setdefault("part_interval_seconds", 0)
         self.iface = FakeInterface()
         reasons = [ReadOnlyReason.FIRMWARE_UNSUPPORTED] if read_only else None
         statuses = [connected_status("gw", read_only_reasons=reasons)]
@@ -141,9 +143,9 @@ class Setup:
         self.recorder = MessageRecorder(self.fx.database, feed)
         self.next_packet = 100
 
-    def hear_relay_of_last_sent(self) -> None:
+    def hear_relay_of_last_sent(self, relay: int = RELAY) -> None:
         packet_id = self.iface.next_packet_id - 1
-        self.fx.acks.on_event(routing_event(packet_id, RELAY))
+        self.fx.acks.on_event(routing_event(packet_id, relay))
 
     def receive(self, text: str, **extra: Any) -> None:
         self.next_packet += 1
@@ -156,6 +158,7 @@ class Setup:
             results: list[T] = []
             async with anyio.create_task_group() as tg:
                 tg.start_soon(self.recorder.run)
+                tg.start_soon(self.fx.service.run)
                 tg.start_soon(self.chat.run)
                 tg.start_soon(self.webhooks.run)
                 results.append(await scenario())
@@ -277,6 +280,52 @@ def test_each_part_waits_until_the_previous_one_is_heard() -> None:
                 await anyio.sleep(0.1)
                 counts.append(len(setup.iface.sent))
                 setup.hear_relay_of_last_sent()
+        return counts
+
+    assert setup.run(scenario) == [1, 2, 3]
+
+
+def test_parts_are_spaced_even_when_each_is_heard_at_once() -> None:
+    # Right after relaying a part, a neighbour may transmit something of its
+    # own, such as a bot answering it, and cannot hear the next part meanwhile.
+    setup = Setup(ack_timeout_seconds=5, part_interval_seconds=0.3)
+    text = "中" * 120  # three parts
+
+    async def scenario() -> list[float]:
+        start = await setup.chat.start("agent-a", "gw")
+        times: list[float] = []
+
+        async def hear_each_part() -> None:
+            while len(times) < 3:
+                await anyio.sleep(0.01)
+                if len(setup.iface.sent) > len(times):
+                    times.append(time.monotonic())
+                    setup.hear_relay_of_last_sent()
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(hear_each_part)
+            await setup.chat.send("agent-a", start.chat.chat_id, text)
+        return times
+
+    times = setup.run(scenario)
+    assert all(later - earlier >= 0.28 for earlier, later in itertools.pairwise(times))
+
+
+def test_direct_message_parts_follow_the_first_relay_not_the_peer_s_ack() -> None:
+    # Over several hops the peer's acknowledgement can take tens of seconds;
+    # the next part only has to wait until the air near the gateway is clear.
+    setup = Setup(ack_timeout_seconds=5, part_gap_seconds=5)
+    text = "中" * 120  # three parts
+
+    async def scenario() -> list[int]:
+        start = await setup.chat.start("agent-a", "gw", to="RR1")
+        counts: list[int] = []
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(setup.chat.send, "agent-a", start.chat.chat_id, text)
+            for _ in range(3):
+                await anyio.sleep(0.1)
+                counts.append(len(setup.iface.sent))
+                setup.hear_relay_of_last_sent(GATEWAY_NUM)
         return counts
 
     assert setup.run(scenario) == [1, 2, 3]
