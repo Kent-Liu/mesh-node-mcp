@@ -9,6 +9,7 @@ from mesh_node_mcp.gateway.events import MeshEvent
 from mesh_node_mcp.gateway.models import ReadOnlyReason
 from mesh_node_mcp.services.messages import (
     BROADCAST_NUM,
+    MessageFeed,
     MessageRecorder,
     SendResult,
     validate_text,
@@ -253,6 +254,34 @@ def test_recorder_stores_received_text_once() -> None:
     assert direct.to == "!a1b2c3d4"
     assert first.to == "broadcast"
     assert (first.from_name, first.snr, first.rssi, first.hops) == ("Ridge Relay", 5.5, -90, 1)
+
+
+def test_feed_announces_each_stored_message_once() -> None:
+    fx = fixture(FakeInterface())
+    feed = MessageFeed()
+    announced: list[Any] = []
+    feed.add_listener(announced.append)
+
+    def broken(record: Any) -> None:
+        raise RuntimeError("listener bug")
+
+    feed.add_listener(broken)
+    recorder = MessageRecorder(fx.database, feed)
+
+    async def scenario() -> None:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(recorder.run)
+            recorder.on_event(text_event(77, "first"))
+            recorder.on_event(text_event(77, "first"))  # replayed after reconnect
+            recorder.on_event(text_event(78, "second"))
+            await anyio.sleep(0.2)
+            tg.cancel_scope.cancel()
+
+    anyio.run(scenario)
+    # A failing listener neither stops the recorder nor hides messages from the others.
+    assert [r.text for r in announced] == ["first", "second"]
+    stored = {m.text: m.id for m in anyio.run(fx.service.list_messages, "gw").messages}
+    assert [r.id for r in announced] == [stored["first"], stored["second"]]
 
 
 def test_list_messages_filters() -> None:

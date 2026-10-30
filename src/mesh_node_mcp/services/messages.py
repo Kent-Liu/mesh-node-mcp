@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -86,11 +87,37 @@ class MessageListResult(BaseModel):
     messages: list[MessageItem]
 
 
+type MessageListener = Callable[[MessageRecord], None]
+
+
+class MessageFeed:
+    """Announces received messages once they are stored.
+
+    Listeners get the record with its message id. A packet the node resends
+    after a reconnect is not stored again, so it is not announced again either.
+    Listeners run on the event loop and must not block.
+    """
+
+    def __init__(self) -> None:
+        self._listeners: list[MessageListener] = []
+
+    def add_listener(self, listener: MessageListener) -> None:
+        self._listeners.append(listener)
+
+    def publish(self, record: MessageRecord) -> None:
+        for listener in self._listeners:
+            try:
+                listener(record)
+            except Exception:
+                logger.exception("message listener failed on %s", record.gateway_id)
+
+
 class MessageRecorder:
     """Stores text messages received by any gateway."""
 
-    def __init__(self, database: Database) -> None:
+    def __init__(self, database: Database, feed: MessageFeed | None = None) -> None:
         self._database = database
+        self._feed = feed
         self._send, self._receive = anyio.create_memory_object_stream[MessageRecord](
             RECORDER_BUFFER
         )
@@ -110,9 +137,14 @@ class MessageRecorder:
         async with self._receive:
             async for record in self._receive:
                 try:
-                    await self._database.run(lambda conn, r=record: insert_message(conn, r))
+                    message_id = await self._database.run(
+                        lambda conn, r=record: insert_message(conn, r)
+                    )
                 except Exception:
                     logger.exception("failed to store message from %s", record.gateway_id)
+                    continue
+                if message_id is not None and self._feed is not None:
+                    self._feed.publish(replace(record, id=message_id))
 
 
 def incoming_record(
@@ -277,7 +309,7 @@ class MessageService:
         except ToolFailure as failure:
             if failure.code != "gateway_not_connected":
                 raise
-        node_num = _node_num(nodes, node) if node else None
+        node_num = resolve_node_num(nodes, node) if node else None
         query = MessageQuery(
             gateway_id=gateway,
             channel_index=channel_index,
@@ -288,7 +320,7 @@ class MessageService:
         )
         records = await self._database.run(lambda conn: query_messages(conn, query))
         names = {int(n["num"]): (n.get("user") or {}).get("longName") for n in nodes.values()}
-        items = [_message_item(record, names) for record in records]
+        items = [message_item(record, names) for record in records]
         return MessageListResult(gateway=gateway, returned=len(items), messages=items)
 
 
@@ -333,7 +365,7 @@ def transmit_text(
     return int(packet.id)
 
 
-def _node_num(nodes: dict[str, dict[str, Any]], ref: str) -> int:
+def resolve_node_num(nodes: dict[str, dict[str, Any]], ref: str) -> int:
     text = ref.strip().removeprefix("!")
     if len(text) == 8:
         try:
@@ -345,7 +377,7 @@ def _node_num(nodes: dict[str, dict[str, Any]], ref: str) -> int:
     return int(resolve_node(nodes, ref)["num"])
 
 
-def _message_item(record: MessageRecord, names: dict[int, str | None]) -> MessageItem:
+def message_item(record: MessageRecord, names: dict[int, str | None]) -> MessageItem:
     hops = None
     if record.hop_start is not None and record.hop_limit is not None:
         hops = record.hop_start - record.hop_limit
