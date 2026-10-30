@@ -1,5 +1,6 @@
 """Chat mode: relaying a conversation by long polling or through a webhook."""
 
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -101,6 +102,8 @@ class Setup:
         rate_limit: RateLimitConfig | None = None,
         read_only: bool = False,
         outcomes: list[PostOutcome] | None = None,
+        ack_timeout_seconds: float = 0.3,
+        **chat_options: Any,
     ) -> None:
         self.iface = FakeInterface()
         reasons = [ReadOnlyReason.FIRMWARE_UNSUPPORTED] if read_only else None
@@ -116,7 +119,8 @@ class Setup:
             self.fx.service,
             self.webhooks,
             idle_seconds=idle_seconds,
-            ack_timeout_seconds=0.3,
+            ack_timeout_seconds=ack_timeout_seconds,
+            **chat_options,
         )
         self.webhooks.attach_chats(self.chat)
         feed = MessageFeed()
@@ -124,6 +128,10 @@ class Setup:
         feed.add_listener(self.webhooks.on_message)
         self.recorder = MessageRecorder(self.fx.database, feed)
         self.next_packet = 100
+
+    def hear_relay_of_last_sent(self) -> None:
+        packet_id = self.iface.next_packet_id - 1
+        self.fx.acks.on_event(routing_event(packet_id, RELAY))
 
     def receive(self, text: str, **extra: Any) -> None:
         self.next_packet += 1
@@ -213,7 +221,7 @@ def test_send_relays_text_and_reports_delivery_later() -> None:
         sent = await setup.chat.send("agent-a", chat_id, "are you there?")
         packet_id = sent.sent[0].packet_id
         setup.fx.acks.on_event(routing_event(packet_id, RELAY))
-        later = await setup.chat.wait("agent-a", chat_id, timeout_seconds=2)
+        later = await setup.chat.wait("agent-a", chat_id, timeout_seconds=0.5)
         return sent, later
 
     sent, later = setup.run(scenario)
@@ -239,6 +247,40 @@ def test_long_text_is_sent_in_parts() -> None:
     assert [len(p.text) for p in result.sent] == [66, 66, 18]
     assert [c["text"] for c in setup.iface.sent] == [p.text for p in result.sent]
     assert result.unsent_text is None
+
+
+def test_each_part_waits_until_the_previous_one_is_heard() -> None:
+    # Sent back to back, a later part is lost on air while neighbours are still
+    # relaying the earlier one.
+    setup = Setup(ack_timeout_seconds=5)
+    text = "中" * 150  # three parts
+
+    async def scenario() -> list[int]:
+        start = await setup.chat.start("agent-a", "gw")
+        counts: list[int] = []
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(setup.chat.send, "agent-a", start.chat.chat_id, text)
+            for _ in range(3):
+                await anyio.sleep(0.1)
+                counts.append(len(setup.iface.sent))
+                setup.hear_relay_of_last_sent()
+        return counts
+
+    assert setup.run(scenario) == [1, 2, 3]
+
+
+def test_a_part_never_heard_holds_the_next_one_back_only_for_a_while() -> None:
+    setup = Setup(ack_timeout_seconds=5, part_gap_seconds=0.2)
+
+    async def scenario() -> tuple[Any, float]:
+        start = await setup.chat.start("agent-a", "gw")
+        began = time.monotonic()
+        result = await setup.chat.send("agent-a", start.chat.chat_id, "中" * 150)
+        return result, time.monotonic() - began
+
+    result, elapsed = setup.run(scenario)
+    assert len(result.sent) == 3
+    assert 0.4 <= elapsed < 2
 
 
 def test_too_long_text_is_refused() -> None:
@@ -267,6 +309,64 @@ def test_rate_limit_part_way_returns_the_rest() -> None:
     assert result.unsent_text is not None and result.unsent_text.startswith("word")
     assert " ".join([*(p.text for p in result.sent), result.unsent_text]) == text
     assert result.error is not None and result.error.startswith("rate_limited")
+
+
+def test_wait_keeps_successful_deliveries_until_a_reply_arrives() -> None:
+    setup = Setup(ack_timeout_seconds=5)
+
+    async def scenario() -> tuple[Any, Any, float]:
+        start = await setup.chat.start("agent-a", "gw")
+        chat_id = start.chat.chat_id
+        sent = await setup.chat.send("agent-a", chat_id, "anyone there?")
+        setup.hear_relay_of_last_sent()
+
+        async def reply() -> None:
+            await anyio.sleep(0.3)
+            setup.receive("here")
+
+        began = time.monotonic()
+        updates: list[Any] = []
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(reply)
+            updates.append(await setup.chat.wait("agent-a", chat_id, timeout_seconds=3))
+        return sent, updates[0], time.monotonic() - began
+
+    sent, update, elapsed = setup.run(scenario)
+    assert elapsed >= 0.25
+    assert [m.text for m in update.messages] == ["here"]
+    assert [(d.message_id, d.delivery) for d in update.deliveries] == [
+        (sent.sent[0].message_id, "relayed")
+    ]
+
+
+def test_wait_returns_kept_deliveries_when_it_times_out() -> None:
+    setup = Setup(ack_timeout_seconds=5)
+
+    async def scenario() -> Any:
+        start = await setup.chat.start("agent-a", "gw")
+        await setup.chat.send("agent-a", start.chat.chat_id, "anyone there?")
+        setup.hear_relay_of_last_sent()
+        return await setup.chat.wait("agent-a", start.chat.chat_id, timeout_seconds=0.3)
+
+    update = setup.run(scenario)
+    assert update.messages == []
+    assert [d.delivery for d in update.deliveries] == ["relayed"]
+
+
+def test_wait_returns_at_once_when_a_message_was_not_heard() -> None:
+    setup = Setup(ack_timeout_seconds=0.2)
+
+    async def scenario() -> tuple[Any, float]:
+        start = await setup.chat.start("agent-a", "gw")
+        await setup.chat.send("agent-a", start.chat.chat_id, "anyone there?")
+        began = time.monotonic()
+        update = await setup.chat.wait("agent-a", start.chat.chat_id, timeout_seconds=5)
+        return update, time.monotonic() - began
+
+    update, elapsed = setup.run(scenario)
+    assert elapsed < 2
+    assert update.messages == []
+    assert [d.delivery for d in update.deliveries] == ["no_ack"]
 
 
 def test_read_only_gateway_refuses_to_send() -> None:

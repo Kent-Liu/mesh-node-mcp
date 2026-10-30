@@ -65,6 +65,14 @@ MAX_PARTS = 5
 DEFAULT_WAIT_SECONDS = 60
 MAX_WAIT_SECONDS = 300
 ACK_TIMEOUT_SECONDS = 30.0
+# A part is sent once the previous one was heard relayed or acknowledged, or
+# after this long. Sent back to back, the next part goes out while neighbours
+# are still relaying the previous one, and LoRa radios cannot listen while they
+# transmit, so it is lost.
+PART_GAP_SECONDS = 10.0
+# Delivery results that end a chat_wait at once; successful ones wait for a
+# message or the timeout, so a send does not cost the agent an extra round trip.
+_UNSUCCESSFUL = frozenset({"failed", "no_ack"})
 # Longer than every webhook retry together, so a push that never reports back
 # (its notification was dropped) is handed to the tools instead of being lost.
 PUSH_GIVE_UP_SECONDS = 10 * 60
@@ -197,6 +205,7 @@ class _AckJob:
     message_id: int
     packet_id: int
     destination_num: int
+    settled: anyio.Event = field(default_factory=anyio.Event, compare=False)
 
 
 class ChatService:
@@ -210,6 +219,7 @@ class ChatService:
         *,
         idle_seconds: float = IDLE_SECONDS,
         ack_timeout_seconds: float = ACK_TIMEOUT_SECONDS,
+        part_gap_seconds: float = PART_GAP_SECONDS,
     ) -> None:
         self._caller = caller
         self._statuses = statuses
@@ -218,6 +228,7 @@ class ChatService:
         self._webhooks = webhooks
         self._idle_seconds = idle_seconds
         self._ack_timeout = ack_timeout_seconds
+        self._part_gap = part_gap_seconds
         self._chats: dict[str, _Chat] = {}
         self._send, self._receive = anyio.create_memory_object_stream[_AckJob](1000)
 
@@ -309,7 +320,11 @@ class ChatService:
         sent: list[SentPart] = []
         unsent: str | None = None
         error: str | None = None
+        settled: anyio.Event | None = None
         for position, part in enumerate(parts):
+            if settled is not None:
+                with anyio.move_on_after(self._part_gap):
+                    await settled.wait()
             try:
                 result = await self._messages.send(
                     chat.gateway_id,
@@ -329,7 +344,7 @@ class ChatService:
                 SentPart(message_id=result.message_id, packet_id=result.packet_id, text=part)
             )
             chat.last_activity = time.monotonic()
-            self._queue_ack(chat, result.message_id, result.packet_id, destination)
+            settled = self._queue_ack(chat, result.message_id, result.packet_id, destination)
         update = await self._collect(chat)
         return ChatSendResult(**update.model_dump(), sent=sent, unsent_text=unsent, error=error)
 
@@ -341,13 +356,12 @@ class ChatService:
         while True:
             self._check_idle(chat)
             changed = chat.changed
-            update = await self._collect(chat)
-            if update.messages or update.deliveries or update.notice or not update.active:
+            final = time.monotonic() >= deadline
+            update = await self._collect(chat, keep_successes=not final)
+            if update.messages or update.deliveries or update.notice or not update.active or final:
                 return update
             remaining = min(deadline, chat.last_activity + self._idle_seconds) - time.monotonic()
             if remaining <= 0:
-                if time.monotonic() >= deadline:
-                    return update
                 continue
             with anyio.move_on_after(remaining):
                 await changed.wait()
@@ -483,8 +497,12 @@ class ChatService:
             if chat.ended_at is not None and now - chat.ended_at > ENDED_KEPT_SECONDS:
                 del self._chats[chat.id]
 
-    async def _collect(self, chat: _Chat) -> ChatUpdate:
-        """Messages not yet returned or pushed, and delivery results, since the last call."""
+    async def _collect(self, chat: _Chat, *, keep_successes: bool = False) -> ChatUpdate:
+        """Messages not yet returned or pushed, and delivery results, since the last call.
+
+        With keep_successes, delivery results stay queued when they are all
+        successful and there is nothing else to return.
+        """
         now = time.monotonic()
         for message_id, began in list(chat.pushing.items()):
             if now - began > PUSH_GIVE_UP_SECONDS:
@@ -506,8 +524,17 @@ class ChatService:
             except ToolFailure:
                 context = None
         names = context.names if context else {}
-        deliveries, chat.deliveries = chat.deliveries, []
         notice, chat.notice = chat.notice, None
+        hold = (
+            keep_successes
+            and not returned
+            and notice is None
+            and chat.active
+            and not any(d.delivery in _UNSUCCESSFUL for d in chat.deliveries)
+        )
+        deliveries: list[DeliveryUpdate] = []
+        if not hold:
+            deliveries, chat.deliveries = chat.deliveries, []
         if not chat.active:
             notice = notice or _ended_notice(chat.ended_reason, self._idle_seconds)
         return ChatUpdate(
@@ -521,14 +548,25 @@ class ChatService:
             notice=notice,
         )
 
-    def _queue_ack(self, chat: _Chat, message_id: int, packet_id: int, destination: int) -> None:
+    def _queue_ack(
+        self, chat: _Chat, message_id: int, packet_id: int, destination: int
+    ) -> anyio.Event | None:
+        """Track a sent message's delivery; the event is set once it is known."""
         job = _AckJob(chat.id, chat.gateway_id, message_id, packet_id, destination)
         try:
             self._send.send_nowait(job)
         except anyio.WouldBlock:
             logger.warning("chat %s: not tracking delivery of message %s", chat.id, message_id)
+            return None
+        return job.settled
 
     async def _settle(self, job: _AckJob) -> None:
+        try:
+            await self._record_delivery(job)
+        finally:
+            job.settled.set()
+
+    async def _record_delivery(self, job: _AckJob) -> None:
         try:
             delivery, error = await self._messages.settle_delivery(
                 job.gateway_id,

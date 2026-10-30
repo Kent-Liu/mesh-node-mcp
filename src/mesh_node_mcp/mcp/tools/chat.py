@@ -18,6 +18,7 @@ from mesh_node_mcp.services.chat import (
     IDLE_SECONDS,
     MAX_PARTS,
     MAX_WAIT_SECONDS,
+    PART_GAP_SECONDS,
     ChatListResult,
     ChatSendResult,
     ChatService,
@@ -48,9 +49,11 @@ Risk: read-only. Starting a chat transmits nothing; chat_send does.
 CHAT_SEND_DESCRIPTION = f"""\
 Send the user's text in a chat, unchanged. Text over {MAX_TEXT_BYTES} bytes
 of UTF-8 is split into several mesh messages (at most {MAX_PARTS}), preferably
-at spaces or punctuation; `sent` lists each part. If sending stops part way,
-for example at the rate limit, `unsent_text` holds the rest and `error` says
-why.
+at spaces or punctuation; `sent` lists each part. Each part waits until the
+previous one was heard relayed or acknowledged, at most {PART_GAP_SECONDS:.0f} seconds,
+because a part sent right after another is easily lost on air; a long text
+therefore takes a while. If sending stops part way, for example at the rate
+limit, `unsent_text` holds the rest and `error` says why.
 
 The call does not wait for acknowledgements: delivery results of sent messages
 arrive in `deliveries` of later chat_send or chat_wait calls. It also returns
@@ -61,10 +64,12 @@ gateway, refused on read-only gateways, and recorded in the audit log.
 """
 
 CHAT_WAIT_DESCRIPTION = f"""\
-Wait for replies in a chat. Returns as soon as a message arrives, or with an
-empty `messages` list when `timeout_seconds` passes (not an error). Show the
-messages to the user, then call again to keep listening, unless `active` is
-false, which means the chat has ended (`notice` says why).
+Wait for replies in a chat. Returns as soon as a message arrives or a sent
+message turns out not to be delivered, or with an empty `messages` list when
+`timeout_seconds` passes (not an error). Successful delivery results of sent
+messages do not end the wait; they come with the next return. Show the messages
+to the user, then call again to keep listening, unless `active` is false, which
+means the chat has ended (`notice` says why).
 
 Each call is a round trip for you, so prefer long timeouts; but while you wait,
 what the user types is only relayed after the call returns. A chat pushed to a
