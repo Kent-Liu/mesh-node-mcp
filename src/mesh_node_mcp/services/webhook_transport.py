@@ -89,7 +89,7 @@ def parse_target(url: str) -> WebhookTarget:
         raise ToolFailure(
             "invalid_argument",
             "webhook URL must not contain credentials",
-            hint="Use the secret to authenticate notifications instead.",
+            hint="Use the secret, or the authorization value, to authenticate notifications.",
         )
     if parts.fragment:
         raise ToolFailure("invalid_argument", "webhook URL must not contain a fragment")
@@ -167,7 +167,14 @@ class WebhookSender:
         return addresses[0]
 
     async def post(
-        self, target: WebhookTarget, secret: str, event: str, delivery_id: str, body: bytes
+        self,
+        target: WebhookTarget,
+        secret: str,
+        event: str,
+        delivery_id: str,
+        body: bytes,
+        *,
+        authorization: str | None = None,
     ) -> PostOutcome:
         try:
             address = await self.check(target)
@@ -186,6 +193,8 @@ class WebhookSender:
             DELIVERY_HEADER: delivery_id,
             SIGNATURE_HEADER: sign(secret, int(time.time()), body),
         }
+        if authorization is not None:
+            headers["Authorization"] = authorization
         extensions = {} if _is_ip(target.host) else {"sni_hostname": target.host}
         # A client per request: pooled connections are keyed by address, and two
         # endpoints behind one address must not share a TLS session for the wrong name.

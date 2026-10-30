@@ -75,6 +75,7 @@ EVENT_PING = "ping"
 # Waits before the second, third and fourth attempt.
 RETRY_DELAYS_SECONDS: tuple[float, ...] = (10, 60, 300)
 MAX_CONCURRENT_PER_ENDPOINT = 4
+MAX_AUTHORIZATION_LENGTH = 1024
 # Notifications waiting for one endpoint, retries included; more are dropped and
 # logged, so an endpoint that is down cannot make memory grow without bound.
 MAX_PENDING_PER_ENDPOINT = 200
@@ -125,6 +126,10 @@ class EndpointStatus(BaseModel):
         description="Notifications given up on since the last success; subscriptions stay active"
     )
     healthy: bool = Field(description="False when the most recent notification failed")
+    authorization: bool = Field(
+        default=False,
+        description="Whether an Authorization header is sent; its value is never shown",
+    )
 
 
 class WebhookSetResult(BaseModel):
@@ -254,8 +259,11 @@ class WebhookService:
         if removed:
             logger.info("removed %d webhook subscriptions of gateway %s", removed, gateway_id)
 
-    async def set_endpoint(self, principal: str | None, url: str, secret: str) -> WebhookSetResult:
+    async def set_endpoint(
+        self, principal: str | None, url: str, secret: str, *, authorization: str | None = None
+    ) -> WebhookSetResult:
         owner = _require(principal)
+        _check_authorization(authorization)
         delivery_id = _delivery_id()
         body = _encode(
             {
@@ -269,7 +277,9 @@ class WebhookService:
         try:
             target = parse_target(url)
             host = target.host
-            outcome = await self._sender.post(target, secret, EVENT_PING, delivery_id, body)
+            outcome = await self._sender.post(
+                target, secret, EVENT_PING, delivery_id, body, authorization=authorization
+            )
             if not outcome.ok:
                 raise _ping_failure(target.host, outcome)
         except ToolFailure as failure:
@@ -278,13 +288,16 @@ class WebhookService:
 
         now = int(time.time())
         replaced = await self._database.run(
-            lambda conn: upsert_webhook_endpoint(conn, owner, url, secret, at=now)
+            lambda conn: upsert_webhook_endpoint(
+                conn, owner, url, secret, at=now, authorization=authorization
+            )
         )
         previous = self._endpoints.get(owner)
         self._endpoints[owner] = WebhookEndpoint(
             principal=owner,
             url=url,
             secret=secret,
+            authorization=authorization,
             created_at=previous.created_at if previous else now,
             updated_at=now,
         )
@@ -293,7 +306,9 @@ class WebhookService:
             owner,
             "success",
             host,
-            f"{'replaced' if replaced else 'registered'}; test event answered {outcome.status}",
+            f"{'replaced' if replaced else 'registered'}"
+            f"{' with an authorization header' if authorization else ''}; "
+            f"test event answered {outcome.status}",
         )
         return WebhookSetResult(
             url=url,
@@ -552,6 +567,7 @@ class WebhookService:
                     delivery.event,
                     delivery.delivery_id,
                     delivery.body,
+                    authorization=endpoint.authorization,
                 )
             attempts += 1
             if outcome.ok or not outcome.retryable:
@@ -736,6 +752,7 @@ def _endpoint_status(endpoint: WebhookEndpoint) -> EndpointStatus:
         last_error=endpoint.last_error,
         consecutive_failures=endpoint.consecutive_failures,
         healthy=endpoint.consecutive_failures == 0,
+        authorization=endpoint.authorization is not None,
     )
 
 
@@ -751,9 +768,28 @@ def _ping_failure(host: str, outcome: PostOutcome) -> ToolFailure:
         f"the test notification to {host} failed: {outcome.describe()}",
         hint=(
             "The endpoint must answer the 'ping' event with a 2xx status; check that the "
-            "receiver is running and accepts this secret. The endpoint was not changed."
+            "receiver is running and accepts this request. A receiver that authenticates "
+            "with a token (HTTP 401 or 403) needs it in `authorization`. "
+            "The endpoint was not changed."
         ),
     )
+
+
+def _check_authorization(value: str | None) -> None:
+    if value is None:
+        return
+    if not value.strip():
+        raise ToolFailure("invalid_argument", "authorization must not be blank")
+    if len(value) > MAX_AUTHORIZATION_LENGTH:
+        raise ToolFailure(
+            "invalid_argument",
+            f"authorization is longer than {MAX_AUTHORIZATION_LENGTH} characters",
+        )
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in value):
+        raise ToolFailure(
+            "invalid_argument",
+            "authorization must not contain line breaks or other control characters",
+        )
 
 
 def _delivery_id() -> str:

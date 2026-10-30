@@ -564,10 +564,17 @@ class WebhookEndpoint:
     last_status: int | None = None
     last_error: str | None = None
     consecutive_failures: int = 0
+    authorization: str | None = None
 
 
 def upsert_webhook_endpoint(
-    conn: sqlite3.Connection, principal: str, url: str, secret: str, *, at: int
+    conn: sqlite3.Connection,
+    principal: str,
+    url: str,
+    secret: str,
+    *,
+    at: int,
+    authorization: str | None = None,
 ) -> bool:
     """Store a token's endpoint; True when it replaced an existing one.
 
@@ -579,11 +586,13 @@ def upsert_webhook_endpoint(
     )
     conn.execute(
         """
-        INSERT INTO webhook_endpoints (principal, url, secret, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT INTO webhook_endpoints
+            (principal, url, secret, authorization, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT (principal) DO UPDATE SET
             url = excluded.url,
             secret = excluded.secret,
+            authorization = excluded.authorization,
             updated_at = excluded.updated_at,
             last_attempt_at = NULL,
             last_success_at = NULL,
@@ -591,7 +600,7 @@ def upsert_webhook_endpoint(
             last_error = NULL,
             consecutive_failures = 0
         """,
-        (principal, url, secret, at, at),
+        (principal, url, secret, authorization, at, at),
     )
     return existed
 

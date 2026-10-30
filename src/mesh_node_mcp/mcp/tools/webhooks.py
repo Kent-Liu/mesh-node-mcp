@@ -20,6 +20,7 @@ from mesh_node_mcp.services.webhook_transport import (
     SIGNATURE_HEADER,
 )
 from mesh_node_mcp.services.webhooks import (
+    MAX_AUTHORIZATION_LENGTH,
     WebhookFailuresResult,
     WebhookRemoveResult,
     WebhookService,
@@ -42,6 +43,12 @@ changed. Every request carries `{EVENT_HEADER}`, `{DELIVERY_HEADER}` (the same
 on retries) and `{SIGNATURE_HEADER}: t=<unix seconds>,v1=<hex>`, where v1 is the
 HMAC-SHA256 of "<t>.<body>" keyed with `secret`; the receiver should check it
 and reject old timestamps.
+
+Some receivers, such as automation services, authenticate with a token in the
+Authorization header instead and answer 401 or 403 without it. Pass the whole
+header value in `authorization` (for example "Bearer <token>"); it is sent with
+every request, kept like the secret and never returned. Calling webhook_set
+again without it removes it.
 
 Risk: write. Changes where this service sends notifications; recorded in the
 audit log (host only).
@@ -167,9 +174,22 @@ def register(tools: ToolRegistrar, service: WebhookService) -> None:
             ),
         ],
         ctx: Context,
+        authorization: Annotated[
+            str | None,
+            Field(
+                min_length=1,
+                max_length=MAX_AUTHORIZATION_LENGTH,
+                description=(
+                    "Authorization header value the receiver requires, such as 'Bearer <token>'; "
+                    "never returned by any tool"
+                ),
+            ),
+        ] = None,
     ) -> WebhookSetResult:
         with reported_failures():
-            return await service.set_endpoint(principal_of(ctx), url, secret)
+            return await service.set_endpoint(
+                principal_of(ctx), url, secret, authorization=authorization
+            )
 
     @tools.tool(WEBHOOK_REMOVE)
     async def webhook_remove(ctx: Context) -> WebhookRemoveResult:

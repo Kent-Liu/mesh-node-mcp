@@ -534,6 +534,7 @@ class PostedRequest:
     event: str
     delivery_id: str
     body: dict[str, Any]
+    authorization: str | None = None
 
 
 class FakeWebhookSender(WebhookSender):
@@ -550,9 +551,18 @@ class FakeWebhookSender(WebhookSender):
         self.posted: list[PostedRequest] = []
 
     async def post(
-        self, target: WebhookTarget, secret: str, event: str, delivery_id: str, body: bytes
+        self,
+        target: WebhookTarget,
+        secret: str,
+        event: str,
+        delivery_id: str,
+        body: bytes,
+        *,
+        authorization: str | None = None,
     ) -> PostOutcome:
-        request = PostedRequest(target.url, secret, event, delivery_id, json.loads(body))
+        request = PostedRequest(
+            target.url, secret, event, delivery_id, json.loads(body), authorization
+        )
         self.posted.append(request)
         if self.respond is not None:
             return self.respond(request)

@@ -43,6 +43,7 @@ RELAY = 0xA001
 OTHER = 0xB002
 URL = "https://hooks.example.com/mesh?k=1"
 SECRET = "s" * 24
+AUTHORIZATION = "Bearer receiver-token-0123456789"
 
 
 # --- URL and address checks -------------------------------------------------
@@ -154,6 +155,20 @@ def test_post_connects_to_the_checked_address_and_signs() -> None:
     assert digest == f"v1={expected.hexdigest()}"
 
 
+def test_authorization_header_is_sent_only_when_given() -> None:
+    sender, seen = sender_with(lambda r: httpx2.Response(204))
+    target = parse_target(URL)
+
+    async def with_header() -> PostOutcome:
+        return await sender.post(target, SECRET, "ping", "d1", b"{}", authorization=AUTHORIZATION)
+
+    assert anyio.run(with_header).ok
+    assert post(sender).ok
+    assert seen[0].headers["authorization"] == AUTHORIZATION
+    assert SIGNATURE_HEADER in seen[0].headers
+    assert "authorization" not in seen[1].headers
+
+
 def test_ipv6_address_is_bracketed() -> None:
     sender, seen = sender_with(lambda r: httpx2.Response(200), "2606:4700::1111")
     assert post(sender).ok
@@ -217,9 +232,12 @@ class Setup:
         self,
         outcomes: list[PostOutcome] | None = None,
         principals: frozenset[str] | None = None,
+        database: Database | None = None,
     ) -> None:
-        self.database = Database(IN_MEMORY)
-        self.database.open()
+        if database is None:
+            database = Database(IN_MEMORY)
+            database.open()
+        self.database = database
         self.iface = FakeInterface()
         self.sender = FakeWebhookSender(outcomes)
         self.service = make_webhook_service(
@@ -565,6 +583,46 @@ def test_given_up_notifications_are_logged_and_flagged() -> None:
     ]
     assert failures.failures[0].host == "hooks.example.com"
     assert setup.run(setup.service.failures, "agent-b", since_hours=1, limit=10).failures == []
+
+
+def test_authorization_goes_with_every_request_and_is_never_shown() -> None:
+    setup = Setup()
+    result = setup.run(
+        setup.service.set_endpoint, "agent-a", URL, SECRET, authorization=AUTHORIZATION
+    )
+    setup.run(setup.service.subscribe, "agent-a", "gw", "channel", channel_index=0)
+    setup.deliver(message(1))
+
+    assert [(p.event, p.authorization) for p in setup.sender.posted] == [
+        ("ping", AUTHORIZATION),
+        ("message.received", AUTHORIZATION),
+    ]
+    status = setup.run(setup.service.status, "agent-a")
+    assert status.endpoint is not None and status.endpoint.authorization
+    shown = [result.model_dump_json(), status.model_dump_json()]
+    shown += [str(entry) for entry in setup.database.run_sync(recent_audit)]
+    assert all("receiver-token" not in text for text in shown)
+
+    # A restart reads it back from the database.
+    restarted = Setup(database=setup.database)
+    restarted.run(restarted.service.restore)
+    restarted.deliver(message(2))
+    assert [p.authorization for p in restarted.sender.posted] == [AUTHORIZATION]
+
+    # Registering again without it drops it.
+    restarted.register()
+    assert restarted.sender.posted[-1].authorization is None
+    status = restarted.run(restarted.service.status, "agent-a")
+    assert status.endpoint is not None and not status.endpoint.authorization
+
+
+@pytest.mark.parametrize("value", ["Bearer a\r\nX-Injected: 1", "Bearer a\nb", "   "])
+def test_authorization_with_line_breaks_or_blank_is_refused(value: str) -> None:
+    setup = Setup()
+    with pytest.raises(ToolFailure) as info:
+        setup.run(setup.service.set_endpoint, "agent-a", URL, SECRET, authorization=value)
+    assert info.value.code == "invalid_argument"
+    assert setup.sender.posted == []
 
 
 def test_subscriptions_survive_a_restart_and_go_with_their_gateway() -> None:

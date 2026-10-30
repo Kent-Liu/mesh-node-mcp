@@ -189,4 +189,10 @@ CREATE TABLE webhook_failures (
 CREATE INDEX webhook_failures_by_principal ON webhook_failures (principal, time);
 """
 
-MIGRATIONS: tuple[str, ...] = (_V1, _V2, _V3, _V4, _V5, _V6)
+_V7 = """
+-- Value of an Authorization header sent with every notification, for receivers
+-- that authenticate with a token rather than the signature. Kept like the secret.
+ALTER TABLE webhook_endpoints ADD COLUMN authorization TEXT;
+"""
+
+MIGRATIONS: tuple[str, ...] = (_V1, _V2, _V3, _V4, _V5, _V6, _V7)
