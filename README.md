@@ -113,7 +113,7 @@ risk of that call.
 | `watch_remove` | write | Stop keeping a node's packets |
 | `watch_list` | read | Watched nodes, stored sample counts and the period they cover |
 | `watch_history` | read | A watched node's history as a field trend or as raw samples |
-| `webhook_set` | write | Register this token's https endpoint and signing secret |
+| `webhook_set` | write | Register this token's https endpoint, signing secret and optional Authorization header |
 | `webhook_remove` | write | Remove this token's endpoint and its subscriptions |
 | `webhook_subscribe` | write | Have a channel's or the direct messages' new messages posted to the endpoint |
 | `webhook_unsubscribe` | write | Remove a subscription |

@@ -182,6 +182,11 @@ several tokens can subscribe to the same channel.
   receiver then needs a certificate the container trusts.
 - `webhook_set` first sends a `ping` event and saves nothing unless the
   endpoint answers it with a 2xx status.
+- Receivers that authenticate with a token rather than the signature, such as
+  the webhook triggers of automation services, answer that `ping` with 401 or
+  403. Pass the whole header value, for example `Bearer <token>`, as
+  `authorization` to `webhook_set`; it is sent as the `Authorization` header
+  with every request, stored like the secret and never returned by a tool.
 - Every request carries `X-Mesh-Node-Event`, `X-Mesh-Node-Delivery` (unchanged
   across retries, for deduplication) and `X-Mesh-Node-Signature:
   t=<unix seconds>,v1=<hex>`, where `v1` is the HMAC-SHA256 of
@@ -217,14 +222,20 @@ several tokens can subscribe to the same channel.
 
 `chat_start` opens a chat with a channel or, by direct message, with one node.
 The agent then relays the user's text with `chat_send`, which splits text over
-200 bytes into up to five messages, and shows the user what comes back. A chat
+200 bytes into up to five messages, and shows the user what comes back. Each
+part is sent once the previous one was heard relayed or acknowledged, or after
+10 seconds: a part sent right behind another is easily lost while neighbours
+are still relaying the first one, since a LoRa radio cannot listen while it
+transmits. A chat
 ends with `chat_stop`, after 30 minutes without a message in either direction,
 or when the service restarts.
 
 Replies reach the agent in one of two ways:
 
 - Without a webhook endpoint the agent calls `chat_wait`, which returns as soon
-  as a message arrives or after `timeout_seconds` (60 by default, at most 300).
+  as a message arrives or a sent message fails, or after `timeout_seconds` (60
+  by default, at most 300). Successful delivery results wait for the next
+  return rather than ending the wait.
   The MCP client's own tool call timeout must be longer than that. Every call
   is a turn of the agent's model, so a longer wait costs fewer tokens, but what
   the user types while the call is waiting is only relayed after it returns.
@@ -275,6 +286,7 @@ connection state. Set `logging.format: json` for log collectors and
 | `watch_history` returns nothing | The node was put on the list after the period asked about, or is not on it at all; nothing is stored retroactively |
 | `webhook_set` returns `webhook_target_refused` | The host resolves to a private, loopback, link-local or CGNAT (Tailscale) address; endpoints must be reachable on the public internet |
 | `webhook_set` returns `webhook_unreachable` | The endpoint did not answer the `ping` with 2xx: the receiver is not running, rejects the signature, or its certificate is not trusted |
+| `webhook_set` returns `webhook_unreachable` with HTTP 401 or 403 | The receiver wants a token; pass it as `authorization`, for example `Bearer <token>` |
 | Notifications stopped arriving | `webhook_status` shows the last error; `webhook_failures` lists what was missed, with message ids for `message_list` |
 | `chat_wait` fails with a client timeout | The client's tool call timeout is shorter than `timeout_seconds` |
 | `Permission denied` opening a serial device | Device group differs from `dialout`; add its GID with `group_add` |

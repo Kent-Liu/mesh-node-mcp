@@ -256,7 +256,7 @@ SQLite 資料庫位於 `/data/mesh-node-mcp.db`（WAL 模式）。服務共用�
 | `config_backups` | 節點設定快照（S-4），含私鑰、Wi-Fi 密碼、channel 與 MQTT 金鑰 |
 | `watch_list` | 各閘道節點的監看名單（W-1） |
 | `node_samples` | 監看節點的封包樣本（W-2），依保留天數定期清除 |
-| `webhook_endpoints` | 各 token 的 webhook 端點（E-1），含簽章金鑰與最近一次派送結果 |
+| `webhook_endpoints` | 各 token 的 webhook 端點（E-1），含簽章金鑰、選填的 Authorization 值與最近一次派送結果 |
 | `webhook_subscriptions` | webhook 訂閱（E-4） |
 | `webhook_failures` | webhook 派送失敗紀錄（E-9），依保留天數定期清除 |
 | `favorite_snapshots` | 遠端節點最愛清單影子資料（F-35） |
@@ -311,6 +311,7 @@ SQLite 資料庫位於 `/data/mesh-node-mcp.db`（WAL 模式）。服務共用�
   - `X-Mesh-Node-Event`：事件類型，例如 `message.received`、`ping`。
   - `X-Mesh-Node-Delivery`：通知 id，同一則通知重試時不變，供接收端去重。
   - `X-Mesh-Node-Signature`：`t=<unix 秒>,v1=<hex>`，`v1` 為以端點金鑰對 `<t>.<本文>` 計算的 HMAC-SHA256。接收端應驗證簽章，並拒絕時間差過大（例如超過 5 分鐘）的請求。
+  - `Authorization`：只在端點設定了 `authorization` 時送出，值原樣帶上。有些接收端（例如自動化服務的 webhook）不驗證簽章，只認 token，缺少時回應 401 或 403。簽章照常送出。
 
   ```json
   {
@@ -342,6 +343,7 @@ SQLite 資料庫位於 `/data/mesh-node-mcp.db`（WAL 模式）。服務共用�
 - 結果記錄：每則通知的最終結果寫回 `webhook_endpoints`（最近派送時間、HTTP 狀態或錯誤、連續失敗次數，成功時歸零），`webhook_status` 據此標示有問題的端點，訂閱本身不停用。放棄的通知寫入 `webhook_failures`（時間、事件、訊息 id、嘗試次數、最後的 HTTP 狀態或錯誤），保留 `storage.webhook_failure_retention_days` 天（預設 7），與訊息共用定期清除迴圈。
 - 測試事件（E-3）：`webhook_set` 送出 `ping` 事件，不重試，未回應 2xx 即拒絕，並回傳狀態碼或錯誤。更換端點時，新端點通過測試後才取代舊端點，失敗時舊端點維持不變。
 - 金鑰：長度 16 至 256 字元。簽章需要原值，因此以明文存於資料庫（與 `config_backups` 的處理方式相同），任何工具都不回傳。稽核紀錄只記錄 URL 的主機名稱，不記錄路徑、查詢字串與金鑰。
+- Authorization 值：選填，最長 1024 字元，不得空白，也不得含換行等控制字元（避免注入其他 header）。與金鑰同樣以明文存於 `webhook_endpoints.authorization`，任何工具都不回傳，`webhook_status` 只標示是否有設定，稽核紀錄只註明有帶 Authorization。再次呼叫 `webhook_set` 而不帶此值時即移除。
 - 工具：`webhook_set`、`webhook_remove`、`webhook_subscribe`、`webhook_unsubscribe` 為一般寫入，寫入稽核紀錄；這些工具只改變服務自身的狀態，不受閘道節點唯讀限制。`webhook_status`、`webhook_failures` 為讀取。所有工具都只作用於呼叫者自己的 token（E-10）。尚未註冊端點時，`webhook_subscribe` 回傳錯誤並提示先呼叫 `webhook_set`。
 - 移除閘道節點時，透過與監看名單相同的清除掛勾刪除其訂閱（E-13）。
 
@@ -351,9 +353,9 @@ SQLite 資料庫位於 `/data/mesh-node-mcp.db`（WAL 模式）。服務共用�
 - 對話狀態只存在記憶體：chat id（隨機產生）、所屬 token、閘道節點、對象（channel index，或 DM 對象的 node num 與送出時使用的 channel index）、送達方式、讀取位置與最後活動時間。服務重啟後對話失效，工具回傳 `chat_not_found` 並提示重新開啟。每個 token 同時最多 5 個對話。
 - 讀取位置以訊息 id 表示。新訊息一律從 `messages` 查詢（id 大於讀取位置且符合對象），記憶體不另存訊息內容。channel 對話取該 channel 收到的廣播訊息，DM 對話取該節點傳給閘道節點的訊息。
 - `chat_start` 回傳最近 10 則對話中的訊息（含送出的）作為前情，讀取位置設在資料庫中最新的訊息。
-- `chat_wait`：若已有新訊息就立即回傳；否則等待 `MessageFeed` 喚醒此對話，或等到逾時（預設 60 秒，上限 300 秒）。逾時回傳空結果，不算錯誤。
+- `chat_wait`：若已有新訊息或送達失敗（`failed`、`no_ack`）就立即回傳；否則等待 `MessageFeed` 喚醒此對話，或等到逾時（預設 60 秒，上限 300 秒）。成功的送達狀態（`relayed`、`delivered`）不會單獨讓等待結束，留到有訊息或逾時時一併回傳：實機上每則訊息送出後約 1 秒就會有轉發狀態，若因此回傳，Agent 每送一則就要多呼叫一次。逾時回傳空的 `messages`，不算錯誤。
 - 送達方式：`chat_start` 的 `delivery` 為 `auto`（預設）、`webhook` 或 `poll`。`auto` 在呼叫者已註冊端點時採 `webhook`，否則採 `poll`；指定 `webhook` 但沒有端點時回傳錯誤。`webhook` 模式下，符合的訊息併入 6-5 的通知（`chat_ids`），訊息抵達時先標記為推送中，端點回應 2xx 後才記錄該訊息已送達此對話；`chat_send`、`chat_wait` 回傳時略過推送中與已送達的訊息，推送放棄（包含端點在重試期間被移除）時交還給工具取回，因此不會遺漏（E-22）。推送中超過 10 分鐘仍無結果（長於所有重試的總時間）的訊息同樣交還給工具，避免通知在佇列中被丟棄時訊息永遠不被取回。讀取位置只會越過已回傳或已推送的訊息。對話期間端點被移除時，對話改為 `poll`，並在下一次工具回傳時說明。
-- `chat_send`：閘道節點唯讀時拒絕。文字依 UTF-8 切成每段不超過 200 bytes，不切斷字元，優先在空白或標點（含全形標點）處切開；單次最多 5 段，超過即拒絕，避免一次呼叫占用過多 airtime。各段依序沿用 `message_send` 的發送流程（各自通過速率限制，寫入訊息紀錄與稽核），不等待 ACK。送達狀態由背景工作等到 ACK 或逾時後寫回訊息紀錄，於下一次 `chat_send`、`chat_wait` 回傳。中途遇到速率限制時停止，回傳已送出的段數與尚未送出的內容（E-23）。
+- `chat_send`：閘道節點唯讀時拒絕。文字依 UTF-8 切成每段不超過 200 bytes，不切斷字元，優先在空白或標點（含全形標點）處切開；單次最多 5 段，超過即拒絕，避免一次呼叫占用過多 airtime。各段依序沿用 `message_send` 的發送流程（各自通過速率限制，寫入訊息紀錄與稽核）。工具本身不等最後一段的 ACK，但下一段要等前一段的送達狀態確定（channel 為聽到鄰居轉發，DM 為對方 ACK 或失敗）才送出，最多等 10 秒。LoRa 無法邊發邊收，連續送出時，鄰居轉發前一段的期間聽不到下一段，下一段就在空中遺失。送達狀態由背景工作等到 ACK 或逾時後寫回訊息紀錄，於下一次 `chat_send`、`chat_wait` 回傳。中途遇到速率限制時停止，回傳已送出的段數與尚未送出的內容（E-23）。
 - 送出的訊息不推送給 webhook，送達狀態只經由工具回傳。
 - 閒置結束：送出或收到訊息才算活動，`chat_wait` 的呼叫本身不算，因此無人回應時 Agent 不會無限輪詢下去。超過 30 分鐘沒有活動即結束對話，等待中的 `chat_wait` 也在此時返回；之後的工具呼叫回傳結束原因。移除閘道節點時，一併結束其對話。已結束的對話保留 1 小時供 `chat_list` 與後續呼叫說明原因，之後移除。
 - 工具風險：`chat_send` 為一般寫入（在 mesh 上發送）。其他工具只改變服務記憶體中的對話狀態，列為讀取，不寫入稽核紀錄。

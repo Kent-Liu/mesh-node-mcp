@@ -160,6 +160,10 @@ client 不必反覆呼叫 `message_list`，可以用 `webhook_set` 註冊 webhoo
   redirect。`webhooks.allow_private_targets` 可在本機開發時放寬位址檢查，但 https
   仍是必要條件，接收端的憑證必須是容器信任的。
 - `webhook_set` 會先送出 `ping` 事件，端點沒有回應 2xx 就不會儲存任何設定。
+- 有些接收端不看簽章、只認 token，例如自動化服務的 webhook 觸發器，這時 `ping` 會
+  得到 401 或 403。請把完整的 header 值（例如 `Bearer <token>`）以 `authorization`
+  傳給 `webhook_set`；之後每個請求都會帶上 `Authorization` header，這個值與金鑰一樣
+  存在資料庫，任何工具都不會回傳。
 - 每個請求都帶有 `X-Mesh-Node-Event`、`X-Mesh-Node-Delivery`（重試時不變，可用來
   去重）與 `X-Mesh-Node-Signature: t=<unix 秒>,v1=<hex>`，`v1` 是以金鑰對
   `<t>.<原始本文>` 計算的 HMAC-SHA256。請在解析 JSON 之前以原始本文驗證，並拒絕
@@ -191,13 +195,15 @@ client 不必反覆呼叫 `message_list`，可以用 `webhook_set` 註冊 webhoo
 
 `chat_start` 開啟與某個 channel 的對話，或以私訊與某個節點對話。之後 Agent 以
 `chat_send` 轉送使用者的文字（超過 200 bytes 時自動切成最多五則），並把對方的回覆
-呈現給使用者。對話以 `chat_stop` 結束；雙向都沒有訊息達 30 分鐘，或服務重啟時，
+呈現給使用者。切開的各則會等前一則確認有鄰居轉發或對方 ACK 才送出，最多等 10 秒：
+LoRa 無法邊發邊收，緊接著送出的下一則，容易在鄰居轉發前一則時於空中遺失。對話以 `chat_stop` 結束；雙向都沒有訊息達 30 分鐘，或服務重啟時，
 也會自動結束。
 
 回覆送到 Agent 的方式有兩種：
 
-- 沒有 webhook 端點時，Agent 呼叫 `chat_wait`：有訊息就立即回傳，否則等到
-  `timeout_seconds`（預設 60 秒，上限 300 秒）。MCP client 自己的工具呼叫逾時必須比
+- 沒有 webhook 端點時，Agent 呼叫 `chat_wait`：有訊息或送出的訊息送達失敗就立即
+  回傳，否則等到 `timeout_seconds`（預設 60 秒，上限 300 秒）。成功的送達狀態不會
+  讓等待提前結束，會在下一次回傳時一併帶回。MCP client 自己的工具呼叫逾時必須比
   這個值長。每次呼叫都是 Agent 模型的一輪推論，等待越久越省 token，但等待期間使用者
   輸入的文字要等呼叫返回後才會送出。
 - token 已註冊端點時，回覆改為送到端點，`chat_ids` 中帶有對話 id，Agent 不需要輪詢。
@@ -241,6 +247,7 @@ unhealthy，因此節點離線不會導致容器反覆重啟；連線狀態請�
 | `watch_history` 查不到資料 | 節點是在查詢期間之後才加入名單，或根本不在名單上；加入前的資料不會回溯保存 |
 | `webhook_set` 回傳 `webhook_target_refused` | 主機解析到私有、loopback、link-local 或 CGNAT（Tailscale）位址；端點必須能從公開網路連到 |
 | `webhook_set` 回傳 `webhook_unreachable` | 端點沒有以 2xx 回應 `ping`：接收端沒有執行、簽章驗證不通過，或憑證不被信任 |
+| `webhook_set` 回傳 `webhook_unreachable`，狀態為 HTTP 401 或 403 | 接收端要求 token；請以 `authorization` 傳入，例如 `Bearer <token>` |
 | 收不到通知了 | `webhook_status` 會顯示最後一次的錯誤；`webhook_failures` 列出漏掉的通知與訊息 id，可用 `message_list` 補取 |
 | `chat_wait` 因 client 逾時而失敗 | client 的工具呼叫逾時比 `timeout_seconds` 短 |
 | 開啟序列埠出現 `Permission denied` | 裝置群組不是 `dialout`；以 `group_add` 加入其 GID |

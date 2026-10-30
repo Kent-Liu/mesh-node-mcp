@@ -101,7 +101,7 @@ TLS 的反向代理連線，不要把 8080 port 直接開放到網際網路。
 | `watch_remove` | write | 停止保存某個節點的封包 |
 | `watch_list` | read | 監看中的節點、已保存的樣本數與涵蓋期間 |
 | `watch_history` | read | 監看節點的歷史：欄位趨勢或原始樣本 |
-| `webhook_set` | write | 註冊此 token 的 https 端點與簽章金鑰 |
+| `webhook_set` | write | 註冊此 token 的 https 端點、簽章金鑰與選填的 Authorization header |
 | `webhook_remove` | write | 移除此 token 的端點與其所有訂閱 |
 | `webhook_subscribe` | write | 把某個 channel 或私訊的新訊息送到端點 |
 | `webhook_unsubscribe` | write | 取消一筆訂閱 |
