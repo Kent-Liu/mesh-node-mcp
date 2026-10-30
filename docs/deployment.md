@@ -194,7 +194,10 @@ several tokens can subscribe to the same channel.
   parsing the JSON, and reject old timestamps:
 
   ```python
-  import hashlib, hmac, time
+  import hashlib
+  import hmac
+  import time
+
 
   def verify(secret: str, header: str, body: bytes, tolerance: int = 300) -> bool:
       fields = dict(part.split("=", 1) for part in header.split(","))
@@ -202,9 +205,8 @@ several tokens can subscribe to the same channel.
       expected = hmac.new(
           secret.encode(), f"{timestamp}.".encode() + body, hashlib.sha256
       ).hexdigest()
-      return abs(time.time() - timestamp) <= tolerance and hmac.compare_digest(
-          expected, fields["v1"]
-      )
+      fresh = abs(time.time() - timestamp) <= tolerance
+      return fresh and hmac.compare_digest(expected, fields["v1"])
   ```
 
 - A notification is attempted up to four times over about six minutes, retrying

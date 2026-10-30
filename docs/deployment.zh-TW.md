@@ -170,7 +170,10 @@ client 不必反覆呼叫 `message_list`，可以用 `webhook_set` 註冊 webhoo
   過舊的時間戳記：
 
   ```python
-  import hashlib, hmac, time
+  import hashlib
+  import hmac
+  import time
+
 
   def verify(secret: str, header: str, body: bytes, tolerance: int = 300) -> bool:
       fields = dict(part.split("=", 1) for part in header.split(","))
@@ -178,9 +181,8 @@ client 不必反覆呼叫 `message_list`，可以用 `webhook_set` 註冊 webhoo
       expected = hmac.new(
           secret.encode(), f"{timestamp}.".encode() + body, hashlib.sha256
       ).hexdigest()
-      return abs(time.time() - timestamp) <= tolerance and hmac.compare_digest(
-          expected, fields["v1"]
-      )
+      fresh = abs(time.time() - timestamp) <= tolerance
+      return fresh and hmac.compare_digest(expected, fields["v1"])
   ```
 
 - 每則通知在大約六分鐘內最多嘗試四次，只有連線錯誤、逾時、429 與 5xx 才會重試。
