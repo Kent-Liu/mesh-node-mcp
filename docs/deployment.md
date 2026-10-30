@@ -224,10 +224,13 @@ several tokens can subscribe to the same channel.
 The agent then relays the user's text with `chat_send`, which splits text over
 150 bytes into up to five messages numbered like "(1/3) ", so the receiver can
 tell when one is missing, and shows the user what comes back. Each
-part is sent once the previous one was heard relayed or acknowledged, or after
-10 seconds: a part sent right behind another is easily lost while neighbours
-are still relaying the first one, since a LoRa radio cannot listen while it
-transmits. A chat
+part is sent once the previous one was heard relayed or acknowledged (at most
+10 seconds) and at least 8 seconds after it: a LoRa radio cannot listen while
+it transmits, so a part sent right behind another is easily lost while
+neighbours relay the first one or send something of their own, such as a bot
+answering it. Over several hops an acknowledgement can take tens of seconds;
+one arriving within 5 minutes of sending still updates the message's delivery
+in `message_list`. A chat
 ends with `chat_stop`, after 30 minutes without a message in either direction,
 or when the service restarts.
 
