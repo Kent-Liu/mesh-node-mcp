@@ -4,7 +4,7 @@ import anyio
 import pytest
 
 from mesh_node_mcp.errors import ToolFailure
-from mesh_node_mcp.services.nodes import NodeService, resolve_node
+from mesh_node_mcp.services.nodes import NodeService, NodeSummary, resolve_node
 from tests.fakes import GATEWAY_NUM, NOW_EPOCH, DirectCaller, FakeInterface, build_nodes
 
 NOW = datetime.fromtimestamp(NOW_EPOCH, UTC)
@@ -44,6 +44,55 @@ def test_list_nodes_sorted_by_last_heard() -> None:
     assert relay.role == "CLIENT"  # omitted in the NodeDB when it is the default
     assert base.role == "ROUTER"
     assert relay.last_heard == datetime.fromtimestamp(NOW_EPOCH - 300, UTC)
+
+
+def list_with(iface: FakeInterface) -> dict[str, NodeSummary]:
+    async def scenario():
+        return await NodeService(DirectCaller({"gw": iface})).list_nodes("gw", now=NOW)
+
+    return {n.id: n for n in anyio.run(scenario).nodes}
+
+
+def test_via_mqtt_comes_from_the_nodedb_until_a_packet_is_received() -> None:
+    iface = FakeInterface()
+    iface.nodes["!0000a002"]["viaMqtt"] = True
+    nodes = list_with(iface)
+    assert nodes["!0000a002"].via_mqtt is True
+    assert nodes["!0000a001"].via_mqtt is False
+
+
+def test_latest_packet_overrides_hops_away() -> None:
+    iface = FakeInterface()
+    iface.nodes["!0000a001"]["lastReceived"] = {"from": 0xA001, "hopStart": 3, "hopLimit": 1}
+    # Converted packets omit zero fields: hop limit 0 means every hop was used.
+    iface.nodes["!0000a002"]["lastReceived"] = {"from": 0xA002, "hopStart": 4}
+    nodes = list_with(iface)
+    assert nodes["!0000a001"].hops_away == 2
+    assert nodes["!0000a002"].hops_away == 4
+
+
+def test_latest_packet_overrides_via_mqtt() -> None:
+    iface = FakeInterface()
+    iface.nodes["!0000a001"]["lastReceived"] = {"from": 0xA001, "viaMqtt": True}
+    # Converted packets omit false fields: this one did not come through MQTT.
+    iface.nodes["!0000a002"]["viaMqtt"] = True
+    iface.nodes["!0000a002"]["lastReceived"] = {"from": 0xA002}
+    nodes = list_with(iface)
+    assert nodes["!0000a001"].via_mqtt is True
+    assert nodes["!0000a002"].via_mqtt is False
+
+
+@pytest.mark.parametrize(
+    "packet",
+    [
+        {"from": 0xA002, "hopLimit": 3},  # sender firmware too old to set hop_start
+        {"from": 0xA002, "hopStart": 2, "hopLimit": 5},  # inconsistent header
+    ],
+)
+def test_packet_without_usable_hop_count_keeps_nodedb_hops(packet: dict) -> None:
+    iface = FakeInterface()
+    iface.nodes["!0000a002"]["lastReceived"] = packet
+    assert list_with(iface)["!0000a002"].hops_away == 2
 
 
 @pytest.mark.parametrize(

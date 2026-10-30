@@ -81,6 +81,13 @@ class NodeSummary(BaseModel):
     last_heard: datetime | None = None
     snr: float | None = Field(default=None, description="dB of the last packet heard directly")
     hops_away: int | None = Field(default=None, description="0 means heard directly")
+    via_mqtt: bool = Field(
+        default=False,
+        description=(
+            "The last packet heard from this node came through an MQTT bridge, so snr "
+            "and hops_away do not describe a radio path"
+        ),
+    )
     battery_level: int | None = Field(default=None, description="101 means external power")
     position: Position | None = None
 
@@ -270,10 +277,34 @@ def node_summary(raw: dict[str, Any], own_num: int) -> NodeSummary:
         is_ignored=bool(raw.get("isIgnored", False)),
         last_heard=datetime.fromtimestamp(last_heard, UTC) if last_heard else None,
         snr=raw.get("snr"),
-        hops_away=raw.get("hopsAway"),
+        hops_away=_hops_away(raw),
+        via_mqtt=_via_mqtt(raw),
         battery_level=metrics.get("batteryLevel"),
         position=_position(raw.get("position")),
     )
+
+
+# The SDK takes hopsAway and viaMqtt from the NodeDB sent at connect time and never
+# updates them; afterwards only text and NodeInfo packets reach the node entry, as
+# `lastReceived`. Packets converted to dicts omit false and zero fields.
+
+
+def _hops_away(raw: dict[str, Any]) -> int | None:
+    packet = raw.get("lastReceived") or {}
+    hop_start = packet.get("hopStart", 0)
+    hop_limit = packet.get("hopLimit", 0)
+    # Same rule the firmware applies in NodeDB::updateFrom: a packet without a
+    # usable hop count leaves the stored value alone.
+    if hop_start and hop_limit <= hop_start:
+        return hop_start - hop_limit
+    return raw.get("hopsAway")
+
+
+def _via_mqtt(raw: dict[str, Any]) -> bool:
+    packet = raw.get("lastReceived")
+    if packet:
+        return bool(packet.get("viaMqtt", False))
+    return bool(raw.get("viaMqtt", False))
 
 
 def _device_metrics(raw: dict[str, Any] | None) -> DeviceMetrics | None:

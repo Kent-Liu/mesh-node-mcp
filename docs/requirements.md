@@ -85,7 +85,7 @@
 |---|---|---|
 | F-1 | 列出所有閘道節點及其連線狀態、韌體版本、是否為唯讀（見 C-8）。 | v1 |
 | F-2 | 查詢節點資訊：owner、硬體型號、韌體版本、role、電量、channel utilization。 | v1 |
-| F-3 | 列出 NodeDB 中的節點：SNR、hops、last heard、位置、是否為最愛。 | v1 |
+| F-3 | 列出 NodeDB 中的節點：SNR、hops、是否經 MQTT 橋接、last heard、位置、是否為最愛。 | v1 |
 | F-4 | 讀取 channel 設定，PSK 預設遮蔽。 | v1 |
 | F-5 | 讀取 config 與 module config，可指定區段。 | v1 |
 | F-6 | 查詢或主動請求 telemetry（裝置、環境）。 | v1 |

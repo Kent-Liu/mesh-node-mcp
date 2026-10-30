@@ -22,7 +22,8 @@ Risk: read-only. Uses state already held by the service; nothing is sent on the 
 
 NODE_LIST_DESCRIPTION = """\
 List nodes in a gateway's NodeDB (every node it has heard), most recently heard
-first. Includes signal (snr, hops_away), battery, favorite flag and position.
+first. Includes signal (snr, hops_away), whether the node was last heard through
+an MQTT bridge (via_mqtt), battery, favorite flag and position.
 
 Use filters to keep results small: the NodeDB can hold hundreds of nodes.
 `total_matching` tells how many nodes matched before `limit` was applied.

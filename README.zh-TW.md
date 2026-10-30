@@ -91,7 +91,7 @@ TLS 的反向代理連線，不要把 8080 port 直接開放到網際網路。
 | `gateway_stop` | write | 關閉閘道節點的連線並維持關閉，把節點讓出來 |
 | `gateway_start` | write | 讓已停止的閘道節點重新連線 |
 | `node_get_info` | read | owner、硬體、韌體、role、電量、channel utilization |
-| `node_list` | read | NodeDB 中的節點：SNR、hops、last heard、位置 |
+| `node_list` | read | NodeDB 中的節點：SNR、hops、是否經 MQTT 橋接、last heard、位置 |
 | `telemetry_get` | read | 閘道節點最近收到的 telemetry |
 | `telemetry_request` | write | 向節點請求最新 telemetry |
 | `traceroute` | write | 追蹤到節點的路徑 |
