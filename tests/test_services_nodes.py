@@ -95,6 +95,53 @@ def test_packet_without_usable_hop_count_keeps_nodedb_hops(packet: dict) -> None
     assert list_with(iface)["!0000a002"].hops_away == 2
 
 
+def hear_unnamed(iface: FakeInterface, num: int, packet: dict) -> None:
+    """Store a node the way the SDK does when its first packet is not a NodeInfo.
+
+    The entry goes into nodesByNum only, with a made-up user.
+    """
+    node_id = f"!{num:08x}"
+    iface.nodesByNum[num] = {
+        "num": num,
+        "user": {
+            "id": node_id,
+            "longName": f"Meshtastic {node_id[-4:]}",
+            "shortName": node_id[-4:],
+            "hwModel": "UNSET",
+        },
+        "lastReceived": packet,
+        "lastHeard": packet.get("rxTime"),
+        "snr": packet.get("rxSnr"),
+    }
+
+
+def test_nodes_heard_without_nodeinfo_are_listed() -> None:
+    iface = FakeInterface()
+    packet = {"from": 0xB001, "rxTime": NOW_EPOCH - 30, "rxSnr": 4.5, "hopStart": 3, "hopLimit": 2}
+    hear_unnamed(iface, 0xB001, packet)
+    result = anyio.run(lambda: NodeService(DirectCaller({"gw": iface})).list_nodes("gw", now=NOW))
+    assert result.total_matching == 5
+    node = next(n for n in result.nodes if n.id == "!0000b001")
+    assert node.hops_away == 1 and node.snr == 4.5
+    assert node.last_heard == datetime.fromtimestamp(NOW_EPOCH - 30, UTC)
+
+
+def test_made_up_names_of_unnamed_nodes_are_dropped() -> None:
+    iface = FakeInterface()
+    hear_unnamed(iface, 0xB001, {"from": 0xB001})
+    node = list_with(iface)["!0000b001"]
+    assert node.long_name is None and node.short_name is None and node.hw_model is None
+
+
+def test_unnamed_nodes_resolve_by_id() -> None:
+    iface = FakeInterface()
+    hear_unnamed(iface, 0xB001, {"from": 0xB001})
+    service = NodeService(DirectCaller({"gw": iface}))
+    snapshot = anyio.run(service.telemetry, "gw", "!0000b001")
+    assert snapshot.node.num == 0xB001
+    assert anyio.run(service.gateway_info, "gw").nodedb_size == 5
+
+
 @pytest.mark.parametrize(
     ("kwargs", "expected_ids", "total"),
     [

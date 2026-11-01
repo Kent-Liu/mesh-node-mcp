@@ -313,6 +313,7 @@ class FakeInterface:
         self.myInfo = mesh_pb2.MyNodeInfo(my_node_num=node_num, reboot_count=42)
         self.localNode = FakeLocalNode()
         self.nodes = build_nodes(node_num)
+        self.nodesByNum = {int(node["num"]): node for node in self.nodes.values()}
         self.isConnected = threading.Event()
         self.isConnected.set()
         self.closed = False

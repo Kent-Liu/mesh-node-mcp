@@ -179,7 +179,6 @@ def read_gateway_info(gateway: str, interface: MeshInterfaceLike) -> GatewayNode
     own = interface.getMyNodeInfo() or {}
     metadata = interface.metadata
     lora = interface.localNode.localConfig.lora
-    nodes = getattr(interface, "nodes", None) or {}
     return GatewayNodeInfo(
         gateway=gateway,
         node=identity,
@@ -199,12 +198,12 @@ def read_gateway_info(gateway: str, interface: MeshInterfaceLike) -> GatewayNode
         has_pkc=metadata.hasPKC if metadata is not None else None,
         can_shutdown=metadata.canShutdown if metadata is not None else None,
         reboot_count=interface.myInfo.reboot_count if interface.myInfo is not None else None,
-        nodedb_size=len(nodes),
+        nodedb_size=len(_node_entries(interface)),
     )
 
 
 def snapshot_nodes(interface: MeshInterfaceLike) -> tuple[dict[str, dict[str, Any]], int]:
-    """Copy the NodeDB and return it with the gateway's own node number.
+    """Copy the NodeDB, keyed by node id, and return it with the gateway's own node number.
 
     The SDK reader thread mutates the NodeDB concurrently, so a copy can fail
     with a size-changed error and is retried.
@@ -212,12 +211,39 @@ def snapshot_nodes(interface: MeshInterfaceLike) -> tuple[dict[str, dict[str, An
     own_num = int(interface.myInfo.my_node_num)
     for attempt in range(_SNAPSHOT_ATTEMPTS):
         try:
-            source = getattr(interface, "nodes", None) or {}
-            return {key: _deep_copy(value) for key, value in dict(source).items()}, own_num
+            return _copy_nodedb(interface), own_num
         except RuntimeError:
             if attempt == _SNAPSHOT_ATTEMPTS - 1:
                 raise
     raise AssertionError("unreachable")
+
+
+# The SDK keeps two views of the NodeDB. `nodes`, keyed by user id, only gets
+# entries from the connect-time NodeDB and NodeInfo packets; `nodesByNum` also
+# holds every node first heard through any other packet, under a user the SDK
+# makes up. Both views share the same entry objects.
+
+
+def _node_entries(interface: MeshInterfaceLike) -> dict[int, dict[str, Any]]:
+    entries: dict[int, dict[str, Any]] = {}
+    for source in (getattr(interface, "nodesByNum", None), getattr(interface, "nodes", None)):
+        for entry in dict(source or {}).values():
+            if "num" in entry:
+                entries.setdefault(int(entry["num"]), entry)
+    return entries
+
+
+def _copy_nodedb(interface: MeshInterfaceLike) -> dict[str, dict[str, Any]]:
+    copied: dict[str, dict[str, Any]] = {}
+    for num, entry in _node_entries(interface).items():
+        node = _deep_copy(entry)
+        user = node.get("user") or {}
+        # hwModel UNSET is the protobuf default, which real NodeInfo dicts omit, so
+        # the string only appears in the SDK's placeholder user.
+        if user.get("hwModel") == "UNSET":
+            node["user"] = {"id": user.get("id") or f"!{num:08x}"}
+        copied[node["user"]["id"] if node.get("user") else f"!{num:08x}"] = node
+    return copied
 
 
 def resolve_node(nodes: dict[str, dict[str, Any]], ref: str) -> dict[str, Any]:

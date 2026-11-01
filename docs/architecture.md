@@ -421,6 +421,7 @@ logging:
 - 回傳採用 `structuredContent`，同時提供簡短文字摘要，供不支援結構化結果的 client 使用。
 - 錯誤以明確的錯誤類型回傳，例如 `gateway_not_connected`、`read_only`、`rate_limited`、`confirmation_invalid`、`confirmation_expired`、`confirmation_mismatch`，並附帶建議的下一步。預期錯誤在 services 層以 `ToolFailure` 表示，工具層轉為 MCP 工具錯誤（`isError: true`），文字格式為 `代碼: 訊息 Hint: 建議`。
 - 查詢類工具只讀取 SDK 已保存在記憶體中的狀態（NodeDB、連線時取得的設定），不在 mesh 上發送封包。NodeDB 由 SDK 讀取執行緒持續更新，讀取時在 worker 執行緒上複製一份快照。
+- SDK 的 NodeDB 有兩份索引：`nodes`（以 user id 為鍵）只收連線時的 NodeDB 與 NodeInfo 封包帶來的節點；先以其他封包被聽到的節點只存在 `nodesByNum`，並帶有 SDK 自行產生的 user（`Meshtastic xxxx`、`hwModel` 為 `UNSET`）。快照以兩者聯集為準，並移除這類自行產生的名稱，因此這些節點也能列出、以 id 指定，名稱顯示為空。
 - channel 資訊只回傳金鑰類型（`none`、`default_key`、`default_key_variant`、`aes128`、`aes256`），不回傳金鑰與 channel URL；變更預覽中金鑰不同但類型相同時標示為「different key」。
 - `channel_url_export` 回傳的 URL 含有金鑰（S-8 預設不回傳），只有設定 `safety.expose_channel_keys: true` 時才註冊。
 - 變更類工具回傳相同格式：`status`（`applied`、`no_change`、`confirmation_required`）、`risk`、`summary`、`changes`（目前值與新值）、`warnings`（例如節點可能重新開機）與 `detail`。
