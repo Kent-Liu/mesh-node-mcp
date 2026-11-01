@@ -4,7 +4,8 @@ import anyio
 import pytest
 
 from mesh_node_mcp.errors import ToolFailure
-from mesh_node_mcp.services.nodes import NodeService, NodeSummary, resolve_node
+from mesh_node_mcp.gateway.events import MeshEvent
+from mesh_node_mcp.services.nodes import HeardTracker, NodeService, NodeSummary, resolve_node
 from tests.fakes import GATEWAY_NUM, NOW_EPOCH, DirectCaller, FakeInterface, build_nodes
 
 NOW = datetime.fromtimestamp(NOW_EPOCH, UTC)
@@ -201,3 +202,96 @@ def test_snapshot_is_independent_of_live_nodedb() -> None:
     result = anyio.run(scenario)
     iface.nodes["!0000a001"]["user"]["longName"] = "Renamed"
     assert any(n.long_name == "Ridge Relay" for n in result.nodes)
+
+
+def heard_event(topic: str, packet: dict, gateway: str = "gw") -> MeshEvent:
+    return MeshEvent(gateway, f"meshtastic.receive.{topic}", {"packet": packet})
+
+
+def list_heard(iface: FakeInterface, tracker: HeardTracker) -> dict[str, NodeSummary]:
+    async def scenario():
+        return await NodeService(DirectCaller({"gw": iface}), tracker).list_nodes("gw", now=NOW)
+
+    return {n.id: n for n in anyio.run(scenario).nodes}
+
+
+def test_any_packet_refreshes_last_heard_and_signal() -> None:
+    # The SDK updates lastHeard, snr and lastReceived only for text and NodeInfo.
+    tracker = HeardTracker()
+    packet = {
+        "from": 0xA002,
+        "rxTime": NOW_EPOCH - 10,
+        "rxSnr": -7.5,
+        "hopStart": 5,
+        "hopLimit": 4,
+        "viaMqtt": True,
+    }
+    tracker.on_event(heard_event("position", packet))
+    node = list_heard(FakeInterface(), tracker)["!0000a002"]
+    assert node.last_heard == datetime.fromtimestamp(NOW_EPOCH - 10, UTC)
+    assert node.snr == -7.5 and node.hops_away == 1 and node.via_mqtt is True
+
+
+def test_heard_packet_moves_node_up_the_list() -> None:
+    tracker = HeardTracker()
+    tracker.on_event(heard_event("telemetry", {"from": 0xA003, "rxTime": NOW_EPOCH + 5}))
+    nodes = list(list_heard(FakeInterface(), tracker))
+    assert nodes[0] == "!0000a003"
+
+
+def test_packet_without_hop_count_or_snr_keeps_earlier_values() -> None:
+    tracker = HeardTracker()
+    first = {"from": 0xA002, "rxTime": NOW_EPOCH - 20, "rxSnr": 3.0, "hopStart": 3, "hopLimit": 3}
+    tracker.on_event(heard_event("position", first))
+    tracker.on_event(heard_event("telemetry", {"from": 0xA002, "rxTime": NOW_EPOCH - 10}))
+    node = list_heard(FakeInterface(), tracker)["!0000a002"]
+    assert node.last_heard == datetime.fromtimestamp(NOW_EPOCH - 10, UTC)
+    assert node.hops_away == 0 and node.snr == 3.0
+
+
+def test_packet_without_rx_time_uses_the_service_clock() -> None:
+    tracker = HeardTracker(clock=lambda: NOW_EPOCH - 5)
+    tracker.on_event(heard_event("position", {"from": 0xA003}))
+    node = list_heard(FakeInterface(), tracker)["!0000a003"]
+    assert node.last_heard == datetime.fromtimestamp(NOW_EPOCH - 5, UTC)
+
+
+def test_newer_nodedb_entry_wins_over_older_tracked_packet() -> None:
+    # After a reconnect the NodeDB carries what the node heard while the service was away.
+    tracker = HeardTracker()
+    tracker.on_event(heard_event("position", {"from": 0xA001, "rxTime": NOW_EPOCH - 3600}))
+    relay = list_heard(FakeInterface(), tracker)["!0000a001"]
+    assert relay.last_heard == datetime.fromtimestamp(NOW_EPOCH - 300, UTC)
+    assert relay.snr == 6.25
+
+
+def test_telemetry_snapshot_uses_tracked_packet() -> None:
+    tracker = HeardTracker()
+    tracker.on_event(heard_event("telemetry", {"from": 0xA001, "rxTime": NOW_EPOCH, "rxSnr": 1.5}))
+    service = NodeService(DirectCaller({"gw": FakeInterface()}), tracker)
+    snapshot = anyio.run(service.telemetry, "gw", "!0000a001")
+    assert snapshot.node.snr == 1.5
+
+
+def test_tracker_ignores_other_events_and_gateways() -> None:
+    tracker = HeardTracker()
+    tracker.on_event(MeshEvent("gw", "meshtastic.node.updated", {"packet": {"from": 0xA003}}))
+    tracker.on_event(heard_event("position", {"from": 0xA003, "rxTime": NOW_EPOCH}, "other"))
+    tracker.on_event(heard_event("position", {"rxTime": NOW_EPOCH}))
+    assert list_heard(FakeInterface(), tracker)["!0000a003"].last_heard != NOW
+
+
+def test_removed_gateway_is_forgotten() -> None:
+    tracker = HeardTracker()
+    tracker.on_event(heard_event("position", {"from": 0xA003, "rxTime": NOW_EPOCH}))
+    anyio.run(tracker.forget_gateway, "gw")
+    assert list_heard(FakeInterface(), tracker)["!0000a003"].last_heard != NOW
+
+
+def test_tracker_keeps_the_most_recently_heard_nodes() -> None:
+    tracker = HeardTracker(max_nodes=2)
+    for num in (0xA001, 0xA002, 0xA003):
+        tracker.on_event(heard_event("position", {"from": num, "rxTime": NOW_EPOCH}))
+    tracker.on_event(heard_event("position", {"from": 0xA002, "rxTime": NOW_EPOCH}))
+    tracker.on_event(heard_event("position", {"from": 0xB001, "rxTime": NOW_EPOCH}))
+    assert set(tracker.snapshot("gw")) == {0xA002, 0xB001}

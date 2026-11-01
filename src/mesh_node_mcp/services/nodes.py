@@ -1,12 +1,17 @@
 """Node information from a gateway's in-memory state.
 
 Everything here reads what the SDK already holds (the NodeDB and the local
-node's config received at connect time); nothing is transmitted on the mesh.
+node's config received at connect time) and the last packet the service saw
+from each node; nothing is transmitted on the mesh.
 """
 
 from __future__ import annotations
 
 import re
+import time
+from collections import OrderedDict
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -14,11 +19,14 @@ from pydantic import BaseModel, Field
 
 from mesh_node_mcp.errors import ToolFailure
 from mesh_node_mcp.gateway.connection import MeshInterfaceLike, read_identity
+from mesh_node_mcp.gateway.events import MeshEvent
 from mesh_node_mcp.gateway.models import NodeIdentity
 from mesh_node_mcp.services.access import GatewayCaller, call_gateway
 from mesh_node_mcp.services.protobuf import enum_name
 
 _SNAPSHOT_ATTEMPTS = 3
+# Far above any firmware NodeDB; only bounds memory if a bridge floods made-up senders.
+_MAX_HEARD_NODES = 5000
 _HEX_ID = re.compile(r"^!?([0-9a-fA-F]{8})$")
 
 
@@ -115,9 +123,68 @@ class TelemetrySnapshot(BaseModel):
     )
 
 
+@dataclass(frozen=True, slots=True)
+class HeardPacket:
+    time: int
+    snr: float | None
+    hops: int | None
+    via_mqtt: bool
+
+
+class HeardTracker:
+    """The last packet of any kind each gateway received from each node.
+
+    The SDK refreshes a node's lastHeard, snr and lastReceived only for text and
+    NodeInfo packets, so a node that sends position or telemetry looks silent.
+    The times come from the packet's rxTime, the gateway node's clock, which is
+    the clock the NodeDB's lastHeard uses too. Kept in memory only: after a
+    restart the connect-time NodeDB is the best source again.
+    """
+
+    def __init__(
+        self, *, max_nodes: int = _MAX_HEARD_NODES, clock: Callable[[], float] = time.time
+    ) -> None:
+        self._max_nodes = max_nodes
+        self._clock = clock
+        self._heard: dict[str, OrderedDict[int, HeardPacket]] = {}
+
+    def on_event(self, event: MeshEvent) -> None:
+        if not event.topic.startswith("meshtastic.receive"):
+            return
+        packet = event.data.get("packet") or {}
+        source = packet.get("from")
+        if source is None:
+            return
+        num = int(source)
+        nodes = self._heard.setdefault(event.gateway_id, OrderedDict())
+        previous = nodes.pop(num, None)
+        # Same rules as the firmware's NodeDB::updateFrom: a missing SNR or an
+        # unusable hop count leaves the stored value alone.
+        snr = packet.get("rxSnr")
+        hops = _packet_hops(packet)
+        if previous is not None:
+            snr = previous.snr if snr is None else snr
+            hops = previous.hops if hops is None else hops
+        nodes[num] = HeardPacket(
+            time=int(packet.get("rxTime") or self._clock()),
+            snr=snr,
+            hops=hops,
+            via_mqtt=bool(packet.get("viaMqtt", False)),
+        )
+        if len(nodes) > self._max_nodes:
+            nodes.popitem(last=False)
+
+    def snapshot(self, gateway_id: str) -> dict[int, HeardPacket]:
+        return dict(self._heard.get(gateway_id) or {})
+
+    async def forget_gateway(self, gateway_id: str) -> None:
+        self._heard.pop(gateway_id, None)
+
+
 class NodeService:
-    def __init__(self, caller: GatewayCaller) -> None:
+    def __init__(self, caller: GatewayCaller, heard: HeardTracker | None = None) -> None:
         self._caller = caller
+        self._heard = heard or HeardTracker()
 
     async def gateway_info(self, gateway: str) -> GatewayNodeInfo:
         return await call_gateway(self._caller, gateway, lambda i: read_gateway_info(gateway, i))
@@ -133,7 +200,10 @@ class NodeService:
         now: datetime | None = None,
     ) -> NodeListResult:
         nodes, own_num = await call_gateway(self._caller, gateway, snapshot_nodes)
-        summaries = [node_summary(raw, own_num) for raw in nodes.values()]
+        heard = self._heard.snapshot(gateway)
+        summaries = [
+            node_summary(raw, own_num, heard.get(int(raw.get("num", 0)))) for raw in nodes.values()
+        ]
 
         if favorites_only:
             summaries = [s for s in summaries if s.is_favorite]
@@ -163,9 +233,10 @@ class NodeService:
     async def telemetry(self, gateway: str, node: str) -> TelemetrySnapshot:
         nodes, own_num = await call_gateway(self._caller, gateway, snapshot_nodes)
         raw = resolve_node(nodes, node)
+        heard = self._heard.snapshot(gateway).get(int(raw["num"]))
         return TelemetrySnapshot(
             gateway=gateway,
-            node=node_summary(raw, own_num),
+            node=node_summary(raw, own_num, heard),
             device_metrics=snake_keys(raw.get("deviceMetrics")),
             environment_metrics=snake_keys(raw.get("environmentMetrics")),
             air_quality_metrics=snake_keys(raw.get("airQualityMetrics")),
@@ -285,11 +356,21 @@ def resolve_node(nodes: dict[str, dict[str, Any]], ref: str) -> dict[str, Any]:
     )
 
 
-def node_summary(raw: dict[str, Any], own_num: int) -> NodeSummary:
+def node_summary(
+    raw: dict[str, Any], own_num: int, heard: HeardPacket | None = None
+) -> NodeSummary:
     num = int(raw.get("num", 0))
     user = raw.get("user") or {}
     metrics = raw.get("deviceMetrics") or {}
     last_heard = raw.get("lastHeard")
+    snr = raw.get("snr")
+    hops_away = _hops_away(raw)
+    via_mqtt = _via_mqtt(raw)
+    if heard is not None and heard.time >= (last_heard or 0):
+        last_heard = heard.time
+        snr = heard.snr if heard.snr is not None else snr
+        hops_away = heard.hops if heard.hops is not None else hops_away
+        via_mqtt = heard.via_mqtt
     return NodeSummary(
         num=num,
         id=user.get("id") or f"!{num:08x}",
@@ -302,9 +383,9 @@ def node_summary(raw: dict[str, Any], own_num: int) -> NodeSummary:
         is_favorite=bool(raw.get("isFavorite", False)),
         is_ignored=bool(raw.get("isIgnored", False)),
         last_heard=datetime.fromtimestamp(last_heard, UTC) if last_heard else None,
-        snr=raw.get("snr"),
-        hops_away=_hops_away(raw),
-        via_mqtt=_via_mqtt(raw),
+        snr=snr,
+        hops_away=hops_away,
+        via_mqtt=via_mqtt,
         battery_level=metrics.get("batteryLevel"),
         position=_position(raw.get("position")),
     )
@@ -316,14 +397,18 @@ def node_summary(raw: dict[str, Any], own_num: int) -> NodeSummary:
 
 
 def _hops_away(raw: dict[str, Any]) -> int | None:
-    packet = raw.get("lastReceived") or {}
+    hops = _packet_hops(raw.get("lastReceived") or {})
+    return hops if hops is not None else raw.get("hopsAway")
+
+
+def _packet_hops(packet: dict[str, Any]) -> int | None:
     hop_start = packet.get("hopStart", 0)
     hop_limit = packet.get("hopLimit", 0)
     # Same rule the firmware applies in NodeDB::updateFrom: a packet without a
     # usable hop count leaves the stored value alone.
     if hop_start and hop_limit <= hop_start:
         return hop_start - hop_limit
-    return raw.get("hopsAway")
+    return None
 
 
 def _via_mqtt(raw: dict[str, Any]) -> bool:

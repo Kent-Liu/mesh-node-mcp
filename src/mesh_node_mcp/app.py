@@ -30,7 +30,7 @@ from mesh_node_mcp.services.gateways import GatewayService
 from mesh_node_mcp.services.messages import MessageFeed, MessageRecorder, MessageService
 from mesh_node_mcp.services.node_config import NodeConfigService
 from mesh_node_mcp.services.node_settings import NodeSettingsService
-from mesh_node_mcp.services.nodes import NodeService
+from mesh_node_mcp.services.nodes import HeardTracker, NodeService
 from mesh_node_mcp.services.operations import OperationRunner
 from mesh_node_mcp.services.registry import Services
 from mesh_node_mcp.services.responses import ResponseTracker
@@ -70,8 +70,10 @@ async def serve(config: AppConfig) -> None:
     feed = MessageFeed()
     recorder = MessageRecorder(database, feed)
     responses = ResponseTracker()
+    heard = HeardTracker()
     manager.add_listener(recorder.on_event)
     manager.add_listener(responses.on_event)
+    manager.add_listener(heard.on_event)
     # One limiter for every transmitting tool, so their airtime shares one budget per gateway.
     limiter = MeshRateLimiter(config.safety.mesh_rate_limit)
     audit = AuditLog(database)
@@ -108,8 +110,10 @@ async def serve(config: AppConfig) -> None:
     feed.add_listener(webhooks.on_message)
     services = Services(
         gateways=GatewayService(manager),
-        gateway_admin=GatewayAdminService(manager, database, runner, [watch, webhooks, chat]),
-        nodes=NodeService(manager),
+        gateway_admin=GatewayAdminService(
+            manager, database, runner, [watch, webhooks, chat, heard]
+        ),
+        nodes=NodeService(manager, heard),
         channels=ChannelService(manager),
         channel_admin=ChannelAdminService(manager, runner, admin, audit),
         node_config=NodeConfigService(manager),

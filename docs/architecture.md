@@ -290,7 +290,7 @@ SQLite 資料庫位於 `/data/mesh-node-mcp.db`（WAL 模式）。服務共用�
 查詢類工具只回報節點目前的狀態，position、telemetry、nodeinfo 等封包在更新 SDK 的 NodeDB 副本後即丟棄。監看名單指定少數節點，將這些封包保存下來供趨勢查詢。
 
 - 擷取方式比照訊息（6-1）：`SampleRecorder` 註冊為 EventBridge listener，訂閱 `meshtastic.receive` 之下的 `position`、`user`、`telemetry`、`routing`、`traceroute`、`neighborinfo`，經記憶體佇列寫入資料庫。名單在記憶體保留一份（閘道節點 id、node num）的集合，因為 listener 在事件迴圈上執行，不可存取資料庫；新增與移除時同步更新。
-- 閘道節點自身的 telemetry 會以封包形式送達 client，因此把閘道節點本身加入監看名單收得到樣本，`variant` 為 `device` 與 `local_stats`。這類樣本抵達時不會更新 SDK NodeDB 中該節點的 `last_heard`，因此不能以 `last_heard` 判斷閘道節點自身是否仍在產生樣本。
+- 閘道節點自身的 telemetry 會以封包形式送達 client，因此把閘道節點本身加入監看名單收得到樣本，`variant` 為 `device` 與 `local_stats`。SDK 收到這類封包時不會更新 NodeDB 中該節點的 `last_heard`，查詢工具回報的 `last_heard` 改由服務自行追蹤（見第 8 節）。
 - 樣本時間採服務收到事件的時間，理由與訊息相同（節點時鐘可能落後或未校時）。
 - 保存每一個封包，不做間隔壓縮；節點在 client 重新連線時會重送暫存的封包，以（閘道節點、node num、類型、封包 id）的唯一索引去除重複。
 - 每筆樣本記錄封包的接收資訊：SNR、RSSI、跳數（`hop_start` 減 `hop_limit`）、channel 與是否經由 MQTT；內容本身以 JSON 存於 `payload`，欄位名為 snake_case。
@@ -422,6 +422,7 @@ logging:
 - 錯誤以明確的錯誤類型回傳，例如 `gateway_not_connected`、`read_only`、`rate_limited`、`confirmation_invalid`、`confirmation_expired`、`confirmation_mismatch`，並附帶建議的下一步。預期錯誤在 services 層以 `ToolFailure` 表示，工具層轉為 MCP 工具錯誤（`isError: true`），文字格式為 `代碼: 訊息 Hint: 建議`。
 - 查詢類工具只讀取 SDK 已保存在記憶體中的狀態（NodeDB、連線時取得的設定），不在 mesh 上發送封包。NodeDB 由 SDK 讀取執行緒持續更新，讀取時在 worker 執行緒上複製一份快照。
 - SDK 的 NodeDB 有兩份索引：`nodes`（以 user id 為鍵）只收連線時的 NodeDB 與 NodeInfo 封包帶來的節點；先以其他封包被聽到的節點只存在 `nodesByNum`，並帶有 SDK 自行產生的 user（`Meshtastic xxxx`、`hwModel` 為 `UNSET`）。快照以兩者聯集為準，並移除這類自行產生的名稱，因此這些節點也能列出、以 id 指定，名稱顯示為空。
+- SDK 只在收到文字與 NodeInfo 封包時更新節點的 `lastHeard`、`snr` 與 `lastReceived`，只送 position、telemetry 的節點看起來會像好幾個小時沒聲音。`HeardTracker` 註冊為 EventBridge listener，記錄每個閘道從每個節點收到的最後一個封包（不分類型）：時間、SNR、跳數與是否經由 MQTT。時間取封包的 `rxTime`，與 NodeDB 的 `lastHeard` 同樣是閘道節點的時鐘；封包沒有 `rxTime` 時改用服務時間。封包沒有 SNR 或可用的跳數時保留先前的值，規則與韌體 `NodeDB::updateFrom` 相同。節點摘要以時間較新的一方為準，因此重新連線後 NodeDB 帶來的較新資料仍會採用。只保存在記憶體，每個閘道最多 5000 個節點，移除閘道時一併清除；服務重新啟動後回到連線時 NodeDB 的資料。
 - channel 資訊只回傳金鑰類型（`none`、`default_key`、`default_key_variant`、`aes128`、`aes256`），不回傳金鑰與 channel URL；變更預覽中金鑰不同但類型相同時標示為「different key」。
 - `channel_url_export` 回傳的 URL 含有金鑰（S-8 預設不回傳），只有設定 `safety.expose_channel_keys: true` 時才註冊。
 - 變更類工具回傳相同格式：`status`（`applied`、`no_change`、`confirmation_required`）、`risk`、`summary`、`changes`（目前值與新值）、`warnings`（例如節點可能重新開機）與 `detail`。
