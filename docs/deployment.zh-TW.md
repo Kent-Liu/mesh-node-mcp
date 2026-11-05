@@ -128,6 +128,35 @@ WSL 發行版內執行 Docker Engine，之後比照 Linux 設定。
 `stopped_since` 與 `stopped_reason`，可用來區分訊息紀錄的空白是服務沒連線，還是
 節點本身安靜。
 
+## 遠端管理節點
+
+`remote_*` 工具管理閘道節點透過 LoRa 連到的節點。遠端節點只在閘道節點的公鑰列於
+自己的 `security.admin_key` 時才接受這些指令，而加入公鑰必須在現場或以直連完成：
+
+1. 呼叫 `remote_admin_key_info` 取得閘道節點的公鑰。
+2. 直連遠端節點並加入公鑰，可用官方 CLI（`meshtastic --set security.admin_key base64:<key>`）
+   或 App 的安全性設定。一顆節點最多可放三把 admin key。
+3. 呼叫 `remote_node_probe`。`trusted` 表示節點接受閘道節點；結果也會列出韌體
+   版本，寫入需要 2.7.15 以上。
+
+兩顆節點都要先收過對方的 NodeInfo：閘道節點以遠端節點的公鑰加密，遠端節點則需要
+閘道節點的公鑰才能解密。缺少公鑰的遠端節點會直接丟棄封包、不回任何訊息，結果會是
+`no_response`。
+
+每個請求都要經 mesh 往返。多跳時回覆常要 30 秒以上，因此工具對每則訊息最多等待
+`remote_admin.reply_timeout_seconds`（預設 90 秒），變更最愛可能需要兩則訊息。
+MCP client 的工具逾時請設得比這更長。服務不會重送，由韌體自行重傳；逾時後五分鐘內
+到達的回覆，仍會記錄在 `remote_node_list` 與影子清單。
+
+- 遠端節點接受閘道節點的金鑰後，韌體會在該節點上把閘道節點設為最愛（角色為
+  `CLIENT_BASE` 時除外）。
+- 無法向遠端節點讀取最愛清單。`remote_favorite_list` 顯示的是影子清單：該節點曾直連
+  本服務時自身 NodeDB 的內容，加上透過 `remote_node_set_favorite` 所做的變更。在手機
+  App 上做的變更不會反映。
+- 變更閘道節點的金鑰對後，所有存著舊公鑰的節點都不再接受遠端管理，
+  `remote_node_list` 也會針對新金鑰重新開始。
+- 若不想讓 Agent 做遠端管理，把六個 `remote_*` 工具列入 `safety.disabled_tools`。
+
 ## 長期觀察節點
 
 查詢類工具只回報節點目前的狀態。`watch_add` 把節點加入某個閘道節點的監看名單，

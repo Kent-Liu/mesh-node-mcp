@@ -141,6 +141,43 @@ Use `no` for a node you mostly use from a phone and only occasionally through
 an agent. `gateway_list` reports `stopped_since` and `stopped_reason`, which
 tells a gap in the message history from a node that went quiet.
 
+## Administering remote nodes
+
+The `remote_*` tools manage nodes the gateway reaches over LoRa. A remote node
+accepts them only when the gateway's public key is in its `security.admin_key`
+list, and adding it has to happen on site or over a direct connection:
+
+1. Call `remote_admin_key_info` for the gateway's public key.
+2. Connect to the remote node directly and add the key, with the official CLI
+   (`meshtastic --set security.admin_key base64:<key>`) or in the app's
+   security settings. A node holds up to three admin keys.
+3. Call `remote_node_probe`. `trusted` means the node accepts the gateway; the
+   result also shows its firmware, and writes need 2.7.15 or later.
+
+Both nodes must have heard each other's NodeInfo before this works: the
+gateway encrypts with the remote node's public key, and the remote node needs
+the gateway's key to decrypt. A remote node missing it drops the packet
+without an answer, which shows up as `no_response`.
+
+Each request travels over the mesh and back. Over several hops an answer often
+takes 30 seconds or more, so the tools wait up to
+`remote_admin.reply_timeout_seconds` (90 by default) for each message, and a
+favorite change can take two messages. Set the MCP client's tool timeout above
+that. The service never resends; the firmware retries on its own, and an answer
+arriving within five minutes of a timeout is still recorded in
+`remote_node_list` and the shadow list.
+
+- Once a remote node accepts the gateway's key, the firmware marks the gateway
+  as a favorite on that node, except in the `CLIENT_BASE` role.
+- Remote nodes cannot be asked for their favorites. `remote_favorite_list`
+  shows a shadow list: the node's own NodeDB from a time it was connected
+  directly to this service, plus changes made through
+  `remote_node_set_favorite`. Changes made in the phone app do not show up.
+- Changing the gateway's key pair ends remote administration on every node
+  that holds the old key, and `remote_node_list` starts over for the new key.
+- To keep agents away from remote administration, list the six `remote_*`
+  tools in `safety.disabled_tools`.
+
 ## Watching nodes over time
 
 Query tools report a node's current state only. `watch_add` puts a node on a

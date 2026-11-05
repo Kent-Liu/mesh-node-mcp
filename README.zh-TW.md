@@ -15,6 +15,8 @@ USB 序列埠與一個或多個節點維持長連線，讓任何支援 MCP 的 A
 - 以 webhook 即時把收到的 channel 訊息或私訊送給 Agent；對話模式讓使用者透過
   Agent 直接與某個 channel 或節點對話
 - 可停止單一閘道節點的連線，把節點僅有的 TCP 連線名額交還，不必停掉整個服務
+- 信任閘道節點 admin key 的遠端節點，可透過 mesh 確認狀態、逐一讀取設定區段與
+  變更最愛清單
 - 寫入前列出「目前值 → 新值」差異；高風險變更需要一次性確認碼
 - 唯讀模式、停用個別工具、mesh 發送速率限制與稽核紀錄
 - 傳輸層為 Streamable HTTP，以 Bearer token 認證
@@ -136,6 +138,12 @@ TLS 的反向代理連線，不要把 8080 port 直接開放到網際網路。
 | `device_shutdown` | dangerous | 關機 |
 | `device_factory_reset` | dangerous | 恢復原廠設定 |
 | `device_nodedb_reset` | dangerous | 清除節點資料庫 |
+| `remote_admin_key_info` | read | 閘道節點的公鑰，以及讓遠端節點信任它的步驟 |
+| `remote_node_probe` | write | 透過 mesh 確認遠端節點是否接受閘道節點，並取得韌體版本 |
+| `remote_node_list` | read | 探測或管理過的遠端節點、信任狀態、最後回覆與錯誤 |
+| `remote_config_get` | write | 讀取遠端節點的單一設定區段 |
+| `remote_node_set_favorite` | write | 在遠端節點加入或移除最愛 |
+| `remote_favorite_list` | read | 服務記錄的遠端節點最愛清單（影子清單） |
 | `discovery_serial_ports` | read | 列出序列埠並標示疑似 Meshtastic 的裝置 |
 | `discovery_serial_probe` | write | 識別序列埠上的節點 |
 | `discovery_network_scan` | write | 掃描私有 IPv4 網段上 TCP 4403 的節點 |
@@ -166,6 +174,7 @@ TLS 的反向代理連線，不要把 8080 port 直接開放到網際網路。
 | `safety` | 全域 `read_only`、`disabled_tools`、確認碼時效、mesh 速率限制、`expose_channel_keys` |
 | `discovery` | 掃描範圍上限（預設 /22）、並行數與逾時 |
 | `webhooks` | `allow_private_targets`，僅供本機開發使用 |
+| `remote_admin` | `remote_*` 工具等待每則回覆的秒數（預設 90） |
 | `storage` | 資料庫路徑，以及訊息、監看名單樣本與 webhook 失敗紀錄的保留天數 |
 | `logging` | 日誌等級，輸出 `text` 或 `json` |
 

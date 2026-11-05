@@ -19,6 +19,8 @@ the CLI, and ships as a container image for amd64 and arm64.
   or node
 - A gateway's connection can be stopped, handing the node's single TCP slot
   back without stopping the service
+- Remote nodes that trust the gateway's admin key can be checked, read one
+  config section at a time and have their favorites changed over the mesh
 - Writes show a "current → new" diff; dangerous changes need a one-time
   confirmation code
 - Read-only mode, per-tool disabling, mesh rate limiting and an audit log
@@ -148,6 +150,12 @@ risk of that call.
 | `device_shutdown` | dangerous | Power off the node |
 | `device_factory_reset` | dangerous | Factory reset the node |
 | `device_nodedb_reset` | dangerous | Clear the node database |
+| `remote_admin_key_info` | read | The gateway's public key and how to make a remote node trust it |
+| `remote_node_probe` | write | Check over the mesh whether a remote node accepts the gateway, and its firmware |
+| `remote_node_list` | read | Remote nodes probed or administered, trust state, last answer and error |
+| `remote_config_get` | write | Read one config section from a remote node |
+| `remote_node_set_favorite` | write | Mark or unmark a favorite on a remote node |
+| `remote_favorite_list` | read | A remote node's favorites as recorded by the service (shadow list) |
 | `discovery_serial_ports` | read | List serial ports and mark likely Meshtastic devices |
 | `discovery_serial_probe` | write | Identify the node on a serial port |
 | `discovery_network_scan` | write | Scan a private IPv4 range for nodes on TCP 4403 |
@@ -182,6 +190,7 @@ with its default. The main sections:
 | `safety` | Global `read_only`, `disabled_tools`, confirmation lifetime, mesh rate limit, `expose_channel_keys` |
 | `discovery` | Largest scan range (default /22), concurrency and timeout |
 | `webhooks` | `allow_private_targets`, for local development only |
+| `remote_admin` | How long the `remote_*` tools wait for each answer (90 seconds by default) |
 | `storage` | Database path and how long messages, watch list samples and webhook failures are kept |
 | `logging` | Level and `text` or `json` output |
 
