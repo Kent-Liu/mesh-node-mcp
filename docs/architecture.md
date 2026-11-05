@@ -242,6 +242,34 @@ MCP 2026-07-28 協定版本改為無狀態設計，對本專案有以下影響�
 - 還原（`config_restore`，`dangerous`）：只接受同一顆節點的備份，避免把另一顆節點的身分與金鑰複製過來。先向節點讀取目前值，與備份逐項比較，只寫入不同的部分；秘密欄位在預覽中遮蔽，channel 金鑰只顯示種類。順序比照 CLI（owner、channel、罐頭訊息、鈴聲、固定座標、config、module config），多個指令包在同一個編輯交易中，節點只存檔、重開機一次。目前韌體沒有的區段不寫入，列在結果的 `not_restored`。
 - 確認碼綁定預覽的變更內容，節點在預覽與確認之間被改變時需重新預覽。
 
+### 5-9 遠端管理（F-26～F-29、F-33～F-35）
+
+遠端節點以獨立的 `remote_*` 工具管理，不在既有工具加上指定遠端節點的參數。既有工具讀取的是 SDK 保存的閘道節點副本，寫入後同步更新副本、多個指令包成交易，高風險欄位也依閘道節點的連線方式判定，這些前提對遠端節點都不成立；另外分開也讓營運者能以 `disabled_tools` 整組停用遠端管理。
+
+韌體行為（`AdminModule`、`Router`，2.7.15）：
+
+- 授權檢查依序為：回覆類訊息直接放行；舊式 `admin` channel（`admin_channel_enabled` 關閉時回 `NOT_AUTHORIZED`）；PKI 加密且送件者公鑰在 `security.admin_key` 的三個位置之一（不符時回 `ADMIN_PUBLIC_KEY_UNAUTHORIZED`）；其餘回 `NOT_AUTHORIZED`。get 請求同樣要通過授權，因此 `get_device_metadata_request` 可用來確認信任狀態。
+- 除了 get 請求，遠端的每個指令都要帶 session passkey，否則回 `ADMIN_BAD_SESSION_KEY`。passkey 為 8 位元組，從節點產生時起 300 秒內有效；收到 get 請求時若已產生超過 150 秒則換新，並附在 get 的回覆中。因此回覆中拿到的 passkey，從送出請求起算至少還有 150 秒可用。
+- 用戶端要求 PKI 加密而閘道節點的 NodeDB 沒有目標節點的 32 位元組公鑰（或閘道節點為 licensed 模式）時，閘道節點自己回 `PKI_FAILED`。目標節點不認得閘道節點的公鑰時解不開封包，直接丟棄，不回任何錯誤。
+- 對 PKI 請求的回覆同樣以 PKI 加密，因此設定區段中的秘密在空中傳輸時受保護。
+- 通過 PKI 授權後，目標節點會把管理端節點設為最愛（角色為 `CLIENT_BASE` 時除外）。
+- `set_favorite_node`、`remove_favorite_node` 只在目標節點的 NodeDB 有該節點時才變更，沒有時仍回覆接受；變更立即存檔，不重新開機。
+- `begin_edit_settings` 沒有逾時，commit 遺失時節點會一直延後存檔與重新開機，因此遠端不使用編輯交易。
+
+官方 SDK 與 CLI（2.7.11）的做法：`--dest` 取得的 `Node` 與本機共用相同方法，`_sendAdmin` 對目標送出 `pkiEncrypted=True` 的封包並附上快取的 passkey；寫入前以 `ensureSessionKey()` 送 `SESSIONKEY_CONFIG` 的 get 請求取得 passkey。SDK 的 passkey 快取不會過期，CLI 等待回覆最多 300 秒且不重送，並拒絕對遠端節點整份匯入或匯出設定。
+
+服務的做法（`services/remote_admin.py`、`services/remote.py`）：
+
+- 封包以 `pki_encrypted`、channel 0 送往目標節點，要求 ACK 與回應，只送一次（韌體負責重傳）；等待時間為 `remote_admin.reply_timeout_seconds`（預設 90 秒）。
+- 送出前在閘道節點上檢查：目標不是閘道節點本身、閘道節點有私鑰且不是 licensed 模式、NodeDB 有目標節點的公鑰。缺少公鑰時不發送，直接回報 `remote_key_unknown`。
+- 回覆依來源判斷：目標節點的 routing 錯誤為節點拒絕，`ADMIN_PUBLIC_KEY_UNAUTHORIZED`、`NOT_AUTHORIZED` 轉為 `remote_not_trusted`；其他節點（通常是閘道節點自己）的 routing 錯誤表示送不到或無法加密，`PKI_FAILED` 轉為 `remote_key_unknown`，其餘轉為 `remote_unreachable`；閘道節點自己回的無錯誤 routing 只是 implicit ACK，不代表目標收到。
+- passkey 由服務自行快取並記錄請求送出時間，120 秒內重複使用，超過就以 `get_device_metadata_request` 重新取得，同時更新韌體版本（F-29）。寫入收到 `ADMIN_BAD_SESSION_KEY` 時重新取得一次再送。
+- 寫入前要求目標韌體版本已知且不低於 2.7.15；版本取自最近一次裝置資訊，passkey 仍有效但沒有版本時也會重新查詢。
+- 每個送出的封包各自取得一次 mesh 速率限制額度；閘道節點唯讀時拒絕。查詢工具不寫入節點，但會在 mesh 上發送，因此風險等級為 `write`，並寫入稽核紀錄。
+- 逾時的請求交給背景工作繼續等，送出後 5 分鐘內到達的回覆仍更新可管理節點清單；最愛變更的項目由「未確認」改為「已接受」，收到錯誤則回復為變更前的項目。
+- 可管理節點清單（`remote_nodes`）以閘道節點的 node num 與公鑰為鍵：信任是對閘道節點的金鑰對而言，閘道節點換金鑰後舊的信任狀態不再適用，清單只列出目前金鑰的項目，並回報其他金鑰留下的筆數。信任狀態：收到授權通過的回覆（包括 `ADMIN_BAD_SESSION_KEY`，passkey 檢查在授權之後）為 `trusted`；被拒絕授權為 `not_trusted`；尚未有結論為 `unknown`。送不到與逾時不改變信任狀態，只記錄為最後錯誤。
+- 影子清單（`remote_favorites`、`remote_favorite_snapshots`）屬於節點（node num），不屬於閘道節點。查詢時先以每個已連線閘道節點自身的 NodeDB 更新其快照（直連快照取代該節點先前所有項目），再加上之後經由服務的變更。信任狀態第一次變為 `trusted` 且已知目標角色不是 `CLIENT_BASE` 時，記錄一筆「推斷」的項目（管理端閘道節點），並在結果中提醒。
+
 ## 6. 資料儲存
 
 SQLite 資料庫位於 `/data/mesh-node-mcp.db`（WAL 模式）。服務共用單一連線，以鎖序列化存取，並在 worker 執行緒中執行，避免阻塞事件迴圈。啟動時依序套用尚未執行的遷移；若資料庫版本比目前程式新，拒絕啟動，不做修改。
@@ -259,7 +287,9 @@ SQLite 資料庫位於 `/data/mesh-node-mcp.db`（WAL 模式）。服務共用�
 | `webhook_endpoints` | 各 token 的 webhook 端點（E-1），含簽章金鑰、選填的 Authorization 值與最近一次派送結果 |
 | `webhook_subscriptions` | webhook 訂閱（E-4） |
 | `webhook_failures` | webhook 派送失敗紀錄（E-9），依保留天數定期清除 |
-| `favorite_snapshots` | 遠端節點最愛清單影子資料（F-35） |
+| `remote_nodes` | 可遠端管理的節點（F-28）：信任狀態、韌體版本、角色、最後探測、最後成功與最後錯誤，以閘道節點的 node num 與公鑰為鍵 |
+| `remote_favorites` | 遠端節點最愛清單影子資料（F-35），每一項含來源與狀態 |
+| `remote_favorite_snapshots` | 各節點最後一次直連快照的時間 |
 
 ### 6-1 訊息
 
@@ -402,6 +432,9 @@ discovery:
 webhooks:
   allow_private_targets: false
 
+remote_admin:
+  reply_timeout_seconds: 90
+
 storage:
   path: /data/mesh-node-mcp.db
   message_retention_days: 30
@@ -417,7 +450,7 @@ logging:
 
 - 工具名稱採 `領域_動作` 形式，例如 `gateway_list`、`node_get_info`、`message_send`。
 - 工具名稱、描述與參數說明使用英文，描述中註明風險等級與副作用。
-- 所有需要指定節點的工具都帶 `gateway` 參數，並保留選填的 `target_node`。
+- 所有需要指定節點的工具都帶 `gateway` 參數；一般工具操作閘道節點本身，遠端節點以 `remote_*` 工具的 `node` 參數指定（見 5-9）。
 - 回傳採用 `structuredContent`，同時提供簡短文字摘要，供不支援結構化結果的 client 使用。
 - 錯誤以明確的錯誤類型回傳，例如 `gateway_not_connected`、`read_only`、`rate_limited`、`confirmation_invalid`、`confirmation_expired`、`confirmation_mismatch`，並附帶建議的下一步。預期錯誤在 services 層以 `ToolFailure` 表示，工具層轉為 MCP 工具錯誤（`isError: true`），文字格式為 `代碼: 訊息 Hint: 建議`。
 - 查詢類工具只讀取 SDK 已保存在記憶體中的狀態（NodeDB、連線時取得的設定），不在 mesh 上發送封包。NodeDB 由 SDK 讀取執行緒持續更新，讀取時在 worker 執行緒上複製一份快照。
@@ -482,6 +515,8 @@ logging:
 │   │   ├── registry.py          # 服務集合，供 MCP 工具註冊使用
 │   │   ├── protobuf.py          # protobuf 轉換輔助
 │   │   ├── admin.py             # 送 AdminMessage 給閘道節點並確認回覆
+│   │   ├── remote_admin.py      # 經閘道節點送 PKI AdminMessage 給遠端節點、session passkey
+│   │   ├── remote.py            # 遠端探測、設定查詢、最愛清單與影子清單
 │   │   ├── gateways.py
 │   │   ├── gateway_admin.py     # 新增、移除並保存動態閘道節點
 │   │   ├── nodes.py
@@ -523,6 +558,7 @@ logging:
 │           ├── config.py
 │           ├── settings.py
 │           ├── security.py
+│           ├── remote.py
 │           ├── backups.py
 │           ├── channels.py
 │           └── device.py
