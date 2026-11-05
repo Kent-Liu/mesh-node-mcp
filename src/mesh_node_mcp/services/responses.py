@@ -51,6 +51,19 @@ class ResponseOutcome:
         return self.reply is not None
 
 
+@dataclass(frozen=True, slots=True)
+class RemoteOutcome:
+    reply: Reply | None
+    error_reason: str | None
+    # True when the error came from the destination itself, which means it
+    # received the packet and refused it; otherwise the packet never got there.
+    error_from_target: bool = False
+
+    @property
+    def received(self) -> bool:
+        return self.reply is not None
+
+
 class ResponseTracker:
     def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
         self._clock = clock
@@ -138,6 +151,36 @@ class ResponseTracker:
 
         result = await self._wait(gateway_id, packet_id, evaluate, timeout_seconds)
         return result if result is not None else ResponseOutcome(None, None)
+
+    async def wait_for_remote(
+        self,
+        gateway_id: str,
+        packet_id: int,
+        *,
+        topic: str,
+        target_num: int,
+        timeout_seconds: float,
+    ) -> RemoteOutcome:
+        """Wait for the answer of a remote node, telling refusals from delivery failures.
+
+        A routing error from the target is its refusal; one from any other node,
+        normally the gateway's own, means the packet could not be encrypted or
+        delivered. A successful routing reply from another node is only an
+        implicit ACK and is ignored.
+        """
+
+        def evaluate(replies: list[Reply]) -> RemoteOutcome | None:
+            for reply in replies:
+                if reply.routing_error is not None:
+                    return RemoteOutcome(
+                        None, reply.routing_error, error_from_target=reply.from_num == target_num
+                    )
+                if reply.topic == topic and reply.from_num == target_num:
+                    return RemoteOutcome(reply, None)
+            return None
+
+        result = await self._wait(gateway_id, packet_id, evaluate, timeout_seconds)
+        return result if result is not None else RemoteOutcome(None, None)
 
     async def _wait[R](
         self,

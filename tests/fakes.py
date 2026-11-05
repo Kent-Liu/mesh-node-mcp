@@ -6,6 +6,7 @@ real node (camelCase NodeDB dicts, protobuf config objects).
 
 from __future__ import annotations
 
+import base64
 import json
 import threading
 from collections.abc import Callable
@@ -54,6 +55,8 @@ from mesh_node_mcp.services.node_settings import NodeSettingsService
 from mesh_node_mcp.services.nodes import NodeService
 from mesh_node_mcp.services.operations import OperationRunner
 from mesh_node_mcp.services.registry import Services
+from mesh_node_mcp.services.remote import RemoteService
+from mesh_node_mcp.services.remote_admin import RemoteAdminSender
 from mesh_node_mcp.services.responses import TOPIC_ROUTING, ResponseTracker
 from mesh_node_mcp.services.security_keys import SecurityKeyService, derive_public_key
 from mesh_node_mcp.services.watch import WatchService, WatchSet
@@ -322,6 +325,8 @@ class FakeInterface:
         self.next_packet_id = 0x1000
         self.on_send: Callable[[int, dict[str, Any]], None] | None = None
         self.firmware = FakeFirmware(self)
+        # Nodes reachable over the mesh, by node number, for remote admin.
+        self.remotes: dict[int, FakeRemoteNode] = {}
 
     def sendText(
         self, text: str, *, destinationId: int | str, wantAck: bool, channelIndex: int
@@ -349,6 +354,7 @@ class FakeInterface:
         channelIndex: int,
         wantAck: bool = False,
         hopLimit: int | None = None,
+        pkiEncrypted: bool = False,
     ) -> mesh_pb2.MeshPacket:
         packet_id = self.next_packet_id
         self.next_packet_id += 1
@@ -360,6 +366,7 @@ class FakeInterface:
             "wantAck": wantAck,
             "channelIndex": channelIndex,
             "hopLimit": hopLimit,
+            "pkiEncrypted": pkiEncrypted,
         }
         self.sent.append(call)
         if self.on_send is not None:
@@ -509,6 +516,9 @@ def answer_admin(
     def on_send(packet_id: int, call: dict[str, Any]) -> None:
         if call.get("portNum") != portnums_pb2.PortNum.ADMIN_APP or silent:
             return
+        if call["destinationId"] != iface.myInfo.my_node_num:
+            _deliver_remote(iface, tracker, gateway_id, packet_id, call)
+            return
         packet = {
             "from": iface.myInfo.my_node_num,
             "decoded": {"requestId": packet_id, "routing": {"errorReason": error or "NONE"}},
@@ -529,6 +539,197 @@ def answer_admin(
             tracker.on_event(MeshEvent(gateway_id, TOPIC_ADMIN, {"packet": answer}))
 
     iface.on_send = on_send
+
+
+class ManualClock:
+    """A monotonic clock the test moves forward by hand."""
+
+    def __init__(self, start: float = 1000.0) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+REMOTE_PUBLIC_KEY = bytes(range(64, 96))
+
+
+class FakeRemoteNode:
+    """A node reached over the mesh, answering admin messages like AdminModule in
+    firmware 2.7.15: admin key check first, then the session passkey for anything
+    but get requests. `clock` stands for the node's uptime in seconds.
+    """
+
+    def __init__(
+        self,
+        num: int,
+        clock: Callable[[], float],
+        *,
+        admin_keys: list[bytes] | None = None,
+        firmware: str = "2.7.15.567b8ea",
+        role: int = config_pb2.Config.DeviceConfig.Role.CLIENT,
+        nodedb: set[int] | None = None,
+    ) -> None:
+        self.num = num
+        self.clock = clock
+        self.admin_keys = list(admin_keys or [])
+        self.metadata = mesh_pb2.DeviceMetadata(
+            firmware_version=firmware,
+            role=role,  # type: ignore[arg-type]
+            hw_model=mesh_pb2.HardwareModel.HELTEC_V3,
+            hasPKC=True,
+        )
+        self.config = build_local_config()
+        self.module_config = build_module_config()
+        self.nodedb = set(nodedb or ())
+        self.favorites: set[int] = set()
+        # False: the node has no public key for the gateway and cannot decrypt.
+        self.knows_gateway = True
+        # False: no node acknowledges the packet and the gateway gives up.
+        self.reachable = True
+        # True: answers wait in `held` until release(), as on a slow multi-hop path.
+        self.hold = False
+        self.held: list[Callable[[], None]] = []
+        self.received: list[admin_pb2.AdminMessage] = []
+        self._passkey = b""
+        self._session_time: float | None = None
+        self._passkeys_made = 0
+
+    def release(self) -> None:
+        held, self.held = self.held, []
+        for deliver in held:
+            deliver()
+
+    def drop_session(self) -> None:
+        """Forget the passkey, as after a restart."""
+        self._session_time = None
+
+    def handle(
+        self, message: admin_pb2.AdminMessage, sender_key: bytes, sender_num: int
+    ) -> tuple[str, admin_pb2.AdminMessage | None]:
+        """Return the routing reason and, for get requests, the admin answer."""
+        copy = admin_pb2.AdminMessage()
+        copy.CopyFrom(message)
+        self.received.append(copy)
+        if sender_key not in self.admin_keys:
+            return "ADMIN_PUBLIC_KEY_UNAUTHORIZED", None
+        if self.metadata.role != config_pb2.Config.DeviceConfig.Role.CLIENT_BASE:
+            self.favorites.add(sender_num)
+        variant = message.WhichOneof("payload_variant") or ""
+        if not variant.startswith("get_") and not self._check_passkey(message.session_passkey):
+            return "ADMIN_BAD_SESSION_KEY", None
+        response = admin_pb2.AdminMessage()
+        if variant == "get_device_metadata_request":
+            response.get_device_metadata_response.CopyFrom(self.metadata)
+        elif variant == "get_config_request":
+            name = admin_pb2.AdminMessage.ConfigType.Name(message.get_config_request)
+            section = name.removesuffix("_CONFIG").lower()
+            getattr(response.get_config_response, section).CopyFrom(getattr(self.config, section))
+        elif variant == "get_module_config_request":
+            section = _MODULE_SECTIONS[message.get_module_config_request]
+            getattr(response.get_module_config_response, section).CopyFrom(
+                getattr(self.module_config, section)
+            )
+        elif variant == "set_favorite_node":
+            if message.set_favorite_node in self.nodedb:
+                self.favorites.add(message.set_favorite_node)
+            return "NONE", None
+        elif variant == "remove_favorite_node":
+            self.favorites.discard(message.remove_favorite_node)
+            return "NONE", None
+        else:
+            return "NONE", None
+        self._set_passkey(response)
+        return "NONE", response
+
+    def _set_passkey(self, response: admin_pb2.AdminMessage) -> None:
+        now = self.clock()
+        if self._session_time is None or now > self._session_time + 150:
+            self._passkeys_made += 1
+            self._passkey = bytes([self._passkeys_made] * 8)
+            self._session_time = now
+        response.session_passkey = self._passkey
+
+    def _check_passkey(self, passkey: bytes) -> bool:
+        return (
+            self._session_time is not None
+            and self._session_time + 300 > self.clock()
+            and passkey == self._passkey
+        )
+
+
+def add_remote(iface: FakeInterface, remote: FakeRemoteNode, *, name: str) -> None:
+    """Put a remote node into the gateway's NodeDB, with its public key, and onto the mesh."""
+    node_id = f"!{remote.num:08x}"
+    entry = {
+        "num": remote.num,
+        "user": {
+            "id": node_id,
+            "longName": name,
+            "shortName": name[:4],
+            "publicKey": base64.b64encode(REMOTE_PUBLIC_KEY).decode(),
+        },
+        "lastHeard": NOW_EPOCH - 120,
+        "hopsAway": 2,
+    }
+    iface.nodes[node_id] = entry
+    iface.nodesByNum[remote.num] = entry
+    iface.remotes[remote.num] = remote
+
+
+def _deliver_remote(
+    iface: FakeInterface,
+    tracker: ResponseTracker,
+    gateway_id: str,
+    packet_id: int,
+    call: dict[str, Any],
+) -> None:
+    own_num = int(iface.myInfo.my_node_num)
+    destination = int(call["destinationId"])
+
+    def routing(from_num: int, reason: str) -> None:
+        packet = {
+            "from": from_num,
+            "decoded": {"requestId": packet_id, "routing": {"errorReason": reason}},
+        }
+        tracker.on_event(MeshEvent(gateway_id, TOPIC_ROUTING, {"packet": packet}))
+
+    # Router::perhapsEncode: PKI needs the destination's public key in the NodeDB.
+    user = (iface.nodesByNum.get(destination) or {}).get("user") or {}
+    if call.get("pkiEncrypted") and not user.get("publicKey"):
+        routing(own_num, "PKI_FAILED")
+        return
+    remote = iface.remotes.get(destination)
+    if remote is None or not remote.reachable:
+        routing(own_num, "MAX_RETRANSMIT")
+        return
+    # A neighbour was heard relaying it: an implicit ACK from the gateway itself.
+    routing(own_num, "NONE")
+    if not remote.knows_gateway:
+        return
+    sender_key = bytes(iface.localNode.localConfig.security.public_key)
+
+    def deliver() -> None:
+        reason, response = remote.handle(call["data"], sender_key, own_num)
+        if response is None:
+            routing(remote.num, reason)
+            return
+        answer = {
+            "from": remote.num,
+            "decoded": {
+                "requestId": packet_id,
+                "admin": {**json_format.MessageToDict(response), "raw": response},
+            },
+        }
+        tracker.on_event(MeshEvent(gateway_id, TOPIC_ADMIN, {"packet": answer}))
+
+    if remote.hold:
+        remote.held.append(deliver)
+    else:
+        deliver()
 
 
 @dataclass
@@ -652,6 +853,14 @@ def make_fixture(
         watch=watch,
         webhooks=webhooks,
         chat=chat,
+        remote=RemoteService(
+            caller,
+            source,
+            RemoteAdminSender(caller, fixture.acks, fixture.limiter, reply_timeout_seconds=1.0),
+            fixture.runner,
+            fixture.database,
+            AuditLog(fixture.database),
+        ),
     )
     return services, fixture
 

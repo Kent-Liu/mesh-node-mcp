@@ -33,6 +33,8 @@ from mesh_node_mcp.services.node_settings import NodeSettingsService
 from mesh_node_mcp.services.nodes import HeardTracker, NodeService
 from mesh_node_mcp.services.operations import OperationRunner
 from mesh_node_mcp.services.registry import Services
+from mesh_node_mcp.services.remote import RemoteService
+from mesh_node_mcp.services.remote_admin import RemoteAdminSender
 from mesh_node_mcp.services.responses import ResponseTracker
 from mesh_node_mcp.services.security_keys import SecurityKeyService
 from mesh_node_mcp.services.watch import SampleRecorder, WatchService, WatchSet
@@ -103,6 +105,19 @@ async def serve(config: AppConfig) -> None:
     )
     messages = MessageService(manager, manager, database, responses, limiter, audit)
     chat = ChatService(manager, manager, database, messages, webhooks)
+    remote = RemoteService(
+        manager,
+        manager,
+        RemoteAdminSender(
+            manager,
+            responses,
+            limiter,
+            reply_timeout_seconds=config.remote_admin.reply_timeout_seconds,
+        ),
+        runner,
+        database,
+        audit,
+    )
     webhooks.attach_chats(chat)
     # Chat first: it marks the messages its webhook chats are waiting for, which
     # the webhook dispatcher then looks up.
@@ -127,6 +142,7 @@ async def serve(config: AppConfig) -> None:
         watch=watch,
         webhooks=webhooks,
         chat=chat,
+        remote=remote,
     )
     await services.gateway_admin.restore()
     await services.watch.restore()
@@ -158,6 +174,7 @@ async def serve(config: AppConfig) -> None:
             tg.start_soon(samples.run)
             tg.start_soon(webhooks.run)
             tg.start_soon(chat.run)
+            tg.start_soon(remote.run)
             tg.start_soon(retention_loop, database, config.storage)
             tg.start_soon(manager.run)
             await server.serve()

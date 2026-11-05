@@ -794,3 +794,232 @@ def list_webhook_failures(
 
 def delete_webhook_failures_before(conn: sqlite3.Connection, cutoff: int) -> int:
     return conn.execute("DELETE FROM webhook_failures WHERE time < ?", (cutoff,)).rowcount
+
+
+type RemoteTrust = Literal["trusted", "not_trusted", "unknown"]
+type FavoriteSource = Literal["direct", "service", "auto_admin"]
+type FavoriteState = Literal["confirmed", "accepted", "unconfirmed", "inferred"]
+
+
+@dataclass(frozen=True, slots=True)
+class RemoteNodeRecord:
+    gateway_num: int
+    gateway_key: str
+    node_num: int
+    node_id: str
+    long_name: str | None = None
+    trust: RemoteTrust = "unknown"
+    firmware: str | None = None
+    hw_model: str | None = None
+    role: str | None = None
+    last_probe_at: int | None = None
+    last_success_at: int | None = None
+    last_error: str | None = None
+    last_error_at: int | None = None
+
+
+def upsert_remote_node(conn: sqlite3.Connection, record: RemoteNodeRecord) -> None:
+    conn.execute(
+        """
+        INSERT INTO remote_nodes (
+            gateway_num, gateway_key, node_num, node_id, long_name, trust, firmware,
+            hw_model, role, last_probe_at, last_success_at, last_error, last_error_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (gateway_num, gateway_key, node_num) DO UPDATE SET
+            node_id = excluded.node_id,
+            long_name = excluded.long_name,
+            trust = excluded.trust,
+            firmware = excluded.firmware,
+            hw_model = excluded.hw_model,
+            role = excluded.role,
+            last_probe_at = excluded.last_probe_at,
+            last_success_at = excluded.last_success_at,
+            last_error = excluded.last_error,
+            last_error_at = excluded.last_error_at
+        """,
+        (
+            record.gateway_num,
+            record.gateway_key,
+            record.node_num,
+            record.node_id,
+            record.long_name,
+            record.trust,
+            record.firmware,
+            record.hw_model,
+            record.role,
+            record.last_probe_at,
+            record.last_success_at,
+            record.last_error,
+            record.last_error_at,
+        ),
+    )
+
+
+def get_remote_node(
+    conn: sqlite3.Connection, gateway_num: int, gateway_key: str, node_num: int
+) -> RemoteNodeRecord | None:
+    row = conn.execute(
+        "SELECT * FROM remote_nodes WHERE gateway_num = ? AND gateway_key = ? AND node_num = ?",
+        (gateway_num, gateway_key, node_num),
+    ).fetchone()
+    return _remote_node_from_row(row) if row is not None else None
+
+
+def list_remote_nodes(
+    conn: sqlite3.Connection, gateway_num: int, gateway_key: str
+) -> list[RemoteNodeRecord]:
+    rows = conn.execute(
+        """
+        SELECT * FROM remote_nodes WHERE gateway_num = ? AND gateway_key = ?
+        ORDER BY IFNULL(last_success_at, 0) DESC, node_num
+        """,
+        (gateway_num, gateway_key),
+    ).fetchall()
+    return [_remote_node_from_row(row) for row in rows]
+
+
+def count_remote_nodes_of_other_keys(
+    conn: sqlite3.Connection, gateway_num: int, gateway_key: str
+) -> int:
+    row = conn.execute(
+        "SELECT COUNT(*) FROM remote_nodes WHERE gateway_num = ? AND gateway_key != ?",
+        (gateway_num, gateway_key),
+    ).fetchone()
+    return int(row[0])
+
+
+def _remote_node_from_row(row: sqlite3.Row) -> RemoteNodeRecord:
+    return RemoteNodeRecord(
+        gateway_num=row["gateway_num"],
+        gateway_key=row["gateway_key"],
+        node_num=row["node_num"],
+        node_id=row["node_id"],
+        long_name=row["long_name"],
+        trust=row["trust"],
+        firmware=row["firmware"],
+        hw_model=row["hw_model"],
+        role=row["role"],
+        last_probe_at=row["last_probe_at"],
+        last_success_at=row["last_success_at"],
+        last_error=row["last_error"],
+        last_error_at=row["last_error_at"],
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class RemoteFavorite:
+    node_num: int
+    favorite_num: int
+    is_favorite: bool
+    source: FavoriteSource
+    state: FavoriteState
+    updated_at: int
+    gateway_id: str | None = None
+    principal: str | None = None
+
+
+def upsert_remote_favorite(conn: sqlite3.Connection, favorite: RemoteFavorite) -> None:
+    conn.execute(
+        """
+        INSERT INTO remote_favorites (
+            node_num, favorite_num, is_favorite, source, state, updated_at, gateway_id, principal
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (node_num, favorite_num) DO UPDATE SET
+            is_favorite = excluded.is_favorite,
+            source = excluded.source,
+            state = excluded.state,
+            updated_at = excluded.updated_at,
+            gateway_id = excluded.gateway_id,
+            principal = excluded.principal
+        """,
+        (
+            favorite.node_num,
+            favorite.favorite_num,
+            int(favorite.is_favorite),
+            favorite.source,
+            favorite.state,
+            favorite.updated_at,
+            favorite.gateway_id,
+            favorite.principal,
+        ),
+    )
+
+
+def get_remote_favorite(
+    conn: sqlite3.Connection, node_num: int, favorite_num: int
+) -> RemoteFavorite | None:
+    row = conn.execute(
+        "SELECT * FROM remote_favorites WHERE node_num = ? AND favorite_num = ?",
+        (node_num, favorite_num),
+    ).fetchone()
+    return _remote_favorite_from_row(row) if row is not None else None
+
+
+def delete_remote_favorite(conn: sqlite3.Connection, node_num: int, favorite_num: int) -> bool:
+    return (
+        conn.execute(
+            "DELETE FROM remote_favorites WHERE node_num = ? AND favorite_num = ?",
+            (node_num, favorite_num),
+        ).rowcount
+        > 0
+    )
+
+
+def list_remote_favorites(conn: sqlite3.Connection, node_num: int) -> list[RemoteFavorite]:
+    rows = conn.execute(
+        "SELECT * FROM remote_favorites WHERE node_num = ? ORDER BY updated_at, favorite_num",
+        (node_num,),
+    ).fetchall()
+    return [_remote_favorite_from_row(row) for row in rows]
+
+
+def replace_direct_favorites(
+    conn: sqlite3.Connection,
+    node_num: int,
+    favorite_nums: list[int],
+    *,
+    taken_at: int,
+    gateway_id: str,
+) -> None:
+    """Make a node's own NodeDB the whole shadow list, replacing every earlier entry."""
+    with conn:
+        conn.execute("BEGIN")
+        conn.execute("DELETE FROM remote_favorites WHERE node_num = ?", (node_num,))
+        conn.executemany(
+            """
+            INSERT INTO remote_favorites (
+                node_num, favorite_num, is_favorite, source, state, updated_at, gateway_id
+            ) VALUES (?, ?, 1, 'direct', 'confirmed', ?, ?)
+            """,
+            [(node_num, num, taken_at, gateway_id) for num in favorite_nums],
+        )
+        conn.execute(
+            """
+            INSERT INTO remote_favorite_snapshots (node_num, taken_at, gateway_id)
+            VALUES (?, ?, ?)
+            ON CONFLICT (node_num) DO UPDATE SET
+                taken_at = excluded.taken_at, gateway_id = excluded.gateway_id
+            """,
+            (node_num, taken_at, gateway_id),
+        )
+
+
+def get_favorite_snapshot(conn: sqlite3.Connection, node_num: int) -> tuple[int, str] | None:
+    row = conn.execute(
+        "SELECT taken_at, gateway_id FROM remote_favorite_snapshots WHERE node_num = ?",
+        (node_num,),
+    ).fetchone()
+    return (int(row["taken_at"]), row["gateway_id"]) if row is not None else None
+
+
+def _remote_favorite_from_row(row: sqlite3.Row) -> RemoteFavorite:
+    return RemoteFavorite(
+        node_num=row["node_num"],
+        favorite_num=row["favorite_num"],
+        is_favorite=bool(row["is_favorite"]),
+        source=row["source"],
+        state=row["state"],
+        updated_at=row["updated_at"],
+        gateway_id=row["gateway_id"],
+        principal=row["principal"],
+    )

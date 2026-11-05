@@ -124,6 +124,11 @@ class WebhooksConfig(_Model):
     allow_private_targets: bool = False
 
 
+class RemoteAdminConfig(_Model):
+    # Answers from nodes several hops away routinely take 30 seconds or more.
+    reply_timeout_seconds: int = Field(default=90, ge=15, le=300)
+
+
 DEFAULT_MESSAGE_RETENTION_DAYS = 30
 # Watched nodes are kept longer than messages: the point of the watch list is
 # trends over weeks (W-3).
@@ -152,6 +157,7 @@ class AppConfig(_Model):
     safety: SafetyConfig = Field(default_factory=SafetyConfig)
     discovery: DiscoveryConfig = Field(default_factory=DiscoveryConfig)
     webhooks: WebhooksConfig = Field(default_factory=WebhooksConfig)
+    remote_admin: RemoteAdminConfig = Field(default_factory=RemoteAdminConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
 

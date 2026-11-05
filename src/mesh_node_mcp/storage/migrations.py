@@ -195,4 +195,48 @@ _V7 = """
 ALTER TABLE webhook_endpoints ADD COLUMN authorization TEXT;
 """
 
-MIGRATIONS: tuple[str, ...] = (_V1, _V2, _V3, _V4, _V5, _V6, _V7)
+_V8 = """
+-- Remote nodes administered or probed through a gateway (F-28). Trust is given
+-- to the gateway node's key pair, so rows are keyed by its node number and
+-- public key rather than by the gateway id.
+CREATE TABLE remote_nodes (
+    gateway_num      INTEGER NOT NULL,
+    gateway_key      TEXT    NOT NULL,
+    node_num         INTEGER NOT NULL,
+    node_id          TEXT    NOT NULL,
+    long_name        TEXT,
+    trust            TEXT    NOT NULL CHECK (trust IN ('trusted', 'not_trusted', 'unknown')),
+    firmware         TEXT,
+    hw_model         TEXT,
+    role             TEXT,
+    last_probe_at    INTEGER,
+    last_success_at  INTEGER,
+    last_error       TEXT,
+    last_error_at    INTEGER,
+    PRIMARY KEY (gateway_num, gateway_key, node_num)
+);
+
+-- Shadow copy of remote nodes' favorites (F-35), owned by the node rather than
+-- a gateway. is_favorite = 0 keeps a removal made through the service.
+CREATE TABLE remote_favorites (
+    node_num      INTEGER NOT NULL,
+    favorite_num  INTEGER NOT NULL,
+    is_favorite   INTEGER NOT NULL,
+    source        TEXT    NOT NULL CHECK (source IN ('direct', 'service', 'auto_admin')),
+    state         TEXT    NOT NULL
+                  CHECK (state IN ('confirmed', 'accepted', 'unconfirmed', 'inferred')),
+    updated_at    INTEGER NOT NULL,
+    gateway_id    TEXT,
+    principal     TEXT,
+    PRIMARY KEY (node_num, favorite_num)
+);
+
+-- When each node's favorites were last read from its own NodeDB.
+CREATE TABLE remote_favorite_snapshots (
+    node_num    INTEGER PRIMARY KEY,
+    taken_at    INTEGER NOT NULL,
+    gateway_id  TEXT    NOT NULL
+);
+"""
+
+MIGRATIONS: tuple[str, ...] = (_V1, _V2, _V3, _V4, _V5, _V6, _V7, _V8)

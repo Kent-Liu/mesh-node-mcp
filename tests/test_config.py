@@ -33,6 +33,13 @@ def test_minimal_config_uses_defaults(tmp_path: Path) -> None:
     assert config.server.path == "/mcp"
     assert config.gateways == []
     assert config.discovery.max_scan_prefix == 22
+    assert config.remote_admin.reply_timeout_seconds == 90
+
+
+def test_remote_reply_timeout_has_a_floor(tmp_path: Path) -> None:
+    content = MINIMAL + "remote_admin:\n  reply_timeout_seconds: 5\n"
+    with pytest.raises(ConfigError, match=r"remote_admin\.reply_timeout_seconds"):
+        load_config(write(tmp_path, content))
 
 
 def test_example_config_is_valid() -> None:

@@ -15,6 +15,7 @@ from mesh_node_mcp.services.messages import MessageService
 from mesh_node_mcp.services.node_config import NodeConfigService
 from mesh_node_mcp.services.node_settings import NodeSettingsService
 from mesh_node_mcp.services.nodes import NodeService
+from mesh_node_mcp.services.remote import RemoteService
 from mesh_node_mcp.services.security_keys import SecurityKeyService
 from mesh_node_mcp.services.watch import WatchService
 from mesh_node_mcp.services.webhooks import WebhookService
@@ -38,3 +39,4 @@ class Services:
     watch: WatchService
     webhooks: WebhookService
     chat: ChatService
+    remote: RemoteService
