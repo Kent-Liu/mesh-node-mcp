@@ -174,7 +174,7 @@ TLS 的反向代理連線，不要把 8080 port 直接開放到網際網路。
 | `safety` | 全域 `read_only`、`disabled_tools`、確認碼時效、mesh 速率限制、`expose_channel_keys` |
 | `discovery` | 掃描範圍上限（預設 /22）、並行數與逾時 |
 | `webhooks` | `allow_private_targets`，僅供本機開發使用 |
-| `remote_admin` | `remote_*` 工具等待每則回覆的秒數（預設 90） |
+| `remote_admin` | `remote_*` 工具等待每則回覆的秒數（預設 90），以及指令等待拒絕的秒數（預設 30） |
 | `storage` | 資料庫路徑，以及訊息、監看名單樣本與 webhook 失敗紀錄的保留天數 |
 | `logging` | 日誌等級，輸出 `text` 或 `json` |
 

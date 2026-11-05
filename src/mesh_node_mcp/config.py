@@ -127,6 +127,9 @@ class WebhooksConfig(_Model):
 class RemoteAdminConfig(_Model):
     # Answers from nodes several hops away routinely take 30 seconds or more.
     reply_timeout_seconds: int = Field(default=90, ge=15, le=300)
+    # Commands a node carries out are never acknowledged, so this only bounds the
+    # wait for a refusal; later refusals are still recorded in the background.
+    command_wait_seconds: int = Field(default=30, ge=5, le=300)
 
 
 DEFAULT_MESSAGE_RETENTION_DAYS = 30

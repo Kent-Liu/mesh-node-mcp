@@ -34,6 +34,7 @@ def test_minimal_config_uses_defaults(tmp_path: Path) -> None:
     assert config.gateways == []
     assert config.discovery.max_scan_prefix == 22
     assert config.remote_admin.reply_timeout_seconds == 90
+    assert config.remote_admin.command_wait_seconds == 30
 
 
 def test_remote_reply_timeout_has_a_floor(tmp_path: Path) -> None:

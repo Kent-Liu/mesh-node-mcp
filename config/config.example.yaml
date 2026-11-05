@@ -54,6 +54,10 @@ remote_admin:
   # How long the remote_* tools wait for each answer from a remote node. Over
   # several hops an answer often takes 30 seconds or more.
   reply_timeout_seconds: 90
+  # How long a command such as remote_node_set_favorite waits for a refusal.
+  # Nodes never acknowledge a command they carried out, so a call without a
+  # refusal ends after this time; a refusal arriving later is still recorded.
+  command_wait_seconds: 30
 
 storage:
   path: /data/mesh-node-mcp.db

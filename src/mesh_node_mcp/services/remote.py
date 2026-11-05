@@ -48,6 +48,7 @@ from mesh_node_mcp.services.operations import OperationPlan, OperationResult, Op
 from mesh_node_mcp.services.protobuf import message_to_dict
 from mesh_node_mcp.services.remote_admin import (
     KEY_UNKNOWN_HINT,
+    UNACKNOWLEDGED_REASONS,
     RemoteAdminSender,
     RemoteAnswer,
     RemoteTarget,
@@ -99,8 +100,18 @@ SHADOW_NOTE = (
     "other way, for example in the phone app, are not reflected."
 )
 UNKNOWN_NODE_WARNING = (
-    "The node accepts this command even when the favorite node is missing from its own "
-    "NodeDB, and then changes nothing; the shadow list can only record it as accepted."
+    "When the favorite node is missing from the remote node's own NodeDB, the command "
+    "changes nothing and the node does not say so."
+)
+NO_ACK_WARNING = (
+    "Nodes do not acknowledge a command they carried out, so this cannot be confirmed; "
+    "no refusal arrived within {seconds:.0f} seconds. A refusal within 5 minutes reverts "
+    "the shadow list entry (remote_favorite_list)."
+)
+MAX_RETRANSMIT_WARNING = (
+    "The gateway reported MAX_RETRANSMIT. That is expected when no neighbour relays the "
+    "packet, because the node does not acknowledge commands; the command may still have "
+    "been carried out."
 )
 AUTO_FAVORITE_WARNING = (
     "The node now accepts this gateway's admin commands and, as the firmware does for a "
@@ -121,9 +132,10 @@ TRUST_DESCRIPTION = (
     "unknown: no answer that tells either way yet"
 )
 FAVORITE_STATE_DESCRIPTION = (
-    "confirmed: read from the node's own NodeDB while directly connected; accepted: the "
-    "node acknowledged the command; unconfirmed: no acknowledgement arrived; inferred: "
-    "the firmware marks the gateway that administers it as a favorite"
+    "confirmed: read from the node's own NodeDB while directly connected; unconfirmed: "
+    "the command was sent and not refused, which is as far as current firmware allows, "
+    "since it does not acknowledge commands; accepted: the node acknowledged the command; "
+    "inferred: the firmware marks the gateway that administers it as a favorite"
 )
 
 
@@ -439,9 +451,12 @@ class RemoteService:
                 self._sender.forget_session(target)
                 became_trusted |= await self._ensure_write_session(target)
                 answer = await self._sender.request(target, command())
-            record, trusted_now = await self._record_contact(target, answer)
-            if answer.state in ("rejected", "failed"):
-                raise _failure(answer, target, self._sender.reply_timeout_seconds)
+            record, trusted_now = await self._record_contact(target, answer, command=True)
+            unacknowledged = (
+                answer.state == "failed" and answer.error_reason in UNACKNOWLEDGED_REASONS
+            )
+            if answer.state == "rejected" or (answer.state == "failed" and not unacknowledged):
+                raise _failure(answer, target, self._sender.command_wait_seconds)
             acknowledged = answer.state == "answered"
             written = RemoteFavorite(
                 node_num=target.num,
@@ -454,7 +469,9 @@ class RemoteService:
                 principal=principal,
             )
             await self._database.run(lambda conn: upsert_remote_favorite(conn, written))
-            if not acknowledged:
+            if unacknowledged:
+                planned.warnings.append(MAX_RETRANSMIT_WARNING)
+            elif not acknowledged:
                 self._watch(
                     _Late(
                         "favorite",
@@ -467,9 +484,7 @@ class RemoteService:
                     )
                 )
                 planned.warnings.append(
-                    f"No acknowledgement within {self._sender.reply_timeout_seconds:.0f} "
-                    "seconds; the command may still have arrived. An acknowledgement within 5 "
-                    "minutes updates the shadow list (remote_favorite_list)."
+                    NO_ACK_WARNING.format(seconds=self._sender.command_wait_seconds)
                 )
             planned.warnings.extend(_contact_warnings(record, became_trusted or trusted_now))
             return {
@@ -531,7 +546,12 @@ class RemoteService:
             )
             if answer.state == "no_response":
                 return
-            await self._record_contact(late.target, answer, probe=late.kind == "probe")
+            await self._record_contact(
+                late.target,
+                answer,
+                probe=late.kind == "probe",
+                command=late.kind == "favorite",
+            )
             if late.kind == "favorite" and late.written is not None:
                 await self._settle_favorite(late, answer)
         except Exception:
@@ -551,6 +571,8 @@ class RemoteService:
                 return  # changed again since; the newer entry wins
             if answer.state == "answered":
                 upsert_remote_favorite(conn, replace(written, state="accepted"))
+            elif answer.state != "rejected":
+                return  # a gateway report such as MAX_RETRANSMIT says nothing either way
             elif late.previous is not None:
                 upsert_remote_favorite(conn, late.previous)
             else:
@@ -601,12 +623,20 @@ class RemoteService:
         return became_trusted
 
     async def _record_contact(
-        self, target: RemoteTarget, answer: RemoteAnswer, *, probe: bool = False
+        self,
+        target: RemoteTarget,
+        answer: RemoteAnswer,
+        *,
+        probe: bool = False,
+        command: bool = False,
     ) -> tuple[RemoteNodeRecord, bool]:
         """Update the node's entry in the list of manageable nodes from an answer.
 
-        Returns the entry and whether the node became trusted with this answer.
+        For a command, silence and MAX_RETRANSMIT are also what success looks
+        like, so they are not recorded as errors. Returns the entry and whether
+        the node became trusted with this answer.
         """
+        silent = answer.state == "no_response" or answer.error_reason in UNACKNOWLEDGED_REASONS
         now = int(self._now())
 
         def update(conn: Any) -> tuple[RemoteNodeRecord, bool]:
@@ -634,6 +664,8 @@ class RemoteService:
                 new = replace(new, trust="not_trusted", last_error=reason, last_error_at=now)
             elif answer.state == "rejected" and reason in AUTHORIZED_REFUSALS:
                 new = replace(new, trust="trusted", last_error=reason, last_error_at=now)
+            elif command and silent:
+                pass
             else:
                 new = replace(new, last_error=reason or "no_response", last_error_at=now)
             upsert_remote_node(conn, new)

@@ -161,11 +161,21 @@ without an answer, which shows up as `no_response`.
 
 Each request travels over the mesh and back. Over several hops an answer often
 takes 30 seconds or more, so the tools wait up to
-`remote_admin.reply_timeout_seconds` (90 by default) for each message, and a
-favorite change can take two messages. Set the MCP client's tool timeout above
-that. The service never resends; the firmware retries on its own, and an answer
-arriving within five minutes of a timeout is still recorded in
-`remote_node_list` and the shadow list.
+`remote_admin.reply_timeout_seconds` (90 by default) for each request. Set the
+MCP client's tool timeout above that plus the command wait below. The service
+never resends; the firmware retries on its own, and an answer arriving within
+five minutes of a timeout is still recorded in `remote_node_list` and the
+shadow list.
+
+A remote node never acknowledges a command it carried out, such as a favorite
+change; the firmware only answers refusals. So `remote_node_set_favorite`
+waits `remote_admin.command_wait_seconds` (30 by default) for a refusal and
+then reports the command as sent, with `remote_acknowledged` false and the
+shadow entry `unconfirmed`. That is the normal result. When the remote node is
+a direct neighbour of the gateway, the gateway may also report
+`MAX_RETRANSMIT`, because nothing acknowledged the packet; the command may
+still have been carried out, and the result says so. A favorite change can take
+two requests, since the session passkey is fetched first.
 
 - Once a remote node accepts the gateway's key, the firmware marks the gateway
   as a favorite on that node, except in the `CLIENT_BASE` role.

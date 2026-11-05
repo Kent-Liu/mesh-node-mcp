@@ -113,6 +113,7 @@ async def serve(config: AppConfig) -> None:
             responses,
             limiter,
             reply_timeout_seconds=config.remote_admin.reply_timeout_seconds,
+            command_wait_seconds=config.remote_admin.command_wait_seconds,
         ),
         runner,
         database,

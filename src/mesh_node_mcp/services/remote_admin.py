@@ -15,6 +15,14 @@ key is one of its admin keys. Rules from AdminModule and Router in firmware
 - When the gateway has no public key for the destination, or is in licensed
   mode, the gateway itself answers PKI_FAILED. A remote node that does not know
   the gateway's public key cannot decrypt the packet and drops it silently.
+- A command the node carries out is never acknowledged. AdminModule marks its
+  closing NONE reply for PKI because the request was, Router::perhapsEncode
+  refuses to PKI-encrypt routing packets and drops it with PKI_FAILED, and
+  the transport ACK is skipped because a module reply was already queued
+  (firmware 2.7.15 to 2.7.26 and develop at the time of writing). Refusals
+  from the key and passkey checks are sent without PKI and do arrive. With no
+  ACK, a gateway that hears no neighbour relaying the packet retransmits it
+  until it reports MAX_RETRANSMIT, although the node may have carried it out.
 
 Commands are sent once. The firmware retransmits packets sent with want_ack and
 reports MAX_RETRANSMIT when nothing acknowledged them; repeating them here
@@ -42,6 +50,8 @@ from mesh_node_mcp.services.nodes import resolve_node, snapshot_nodes
 from mesh_node_mcp.services.responses import TOPIC_ROUTING, RemoteOutcome, ResponseTracker
 
 SEND_TIMEOUT_SECONDS = 15.0
+# Gateway reports that do not show whether a command reached the node, see above.
+UNACKNOWLEDGED_REASONS = frozenset({"MAX_RETRANSMIT"})
 # Below the 150 seconds a passkey is guaranteed to last, leaving time for the
 # command that uses it to reach the node.
 SESSION_REUSE_SECONDS = 120.0
@@ -94,12 +104,14 @@ class RemoteAdminSender:
         limiter: MeshRateLimiter,
         *,
         reply_timeout_seconds: float,
+        command_wait_seconds: float,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._caller = caller
         self._responses = responses
         self._limiter = limiter
         self._timeout = reply_timeout_seconds
+        self._command_wait = command_wait_seconds
         self._clock = clock
         # (gateway id, node number) -> (passkey, when the request that got it was sent)
         self._passkeys: dict[tuple[str, int], tuple[bytes, float]] = {}
@@ -107,6 +119,10 @@ class RemoteAdminSender:
     @property
     def reply_timeout_seconds(self) -> float:
         return self._timeout
+
+    @property
+    def command_wait_seconds(self) -> float:
+        return self._command_wait
 
     async def resolve(self, gateway: str, node: str) -> RemoteTarget:
         return await call_gateway(
@@ -130,8 +146,9 @@ class RemoteAdminSender:
         """Send one admin message to the remote node and wait for its answer.
 
         `answer` names the admin field a get request is answered with; without
-        it the node's routing reply is the answer. Commands carry the cached
-        passkey; callers make sure there is a current one (has_session).
+        it the message is a command, which only a refusal answers, and the wait
+        is command_wait_seconds. Commands carry the cached passkey; callers
+        make sure there is a current one (has_session).
         """
         retry_after = self._limiter.try_acquire(target.gateway)
         if retry_after is not None:
@@ -151,8 +168,9 @@ class RemoteAdminSender:
             lambda i: send_remote_admin(i, target.num, message),
             timeout_seconds=SEND_TIMEOUT_SECONDS,
         )
+        timeout = self._timeout if answer is not None else self._command_wait
         return await self.await_answer(
-            target, packet_id, sent_at, answer=answer, timeout_seconds=self._timeout
+            target, packet_id, sent_at, answer=answer, timeout_seconds=timeout
         )
 
     async def await_answer(

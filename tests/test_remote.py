@@ -19,6 +19,7 @@ from mesh_node_mcp.safety.redaction import REDACTED
 from mesh_node_mcp.services.audit import AuditLog
 from mesh_node_mcp.services.remote import (
     AUTO_FAVORITE_WARNING,
+    MAX_RETRANSMIT_WARNING,
     UNKNOWN_NODE_WARNING,
     RemoteService,
 )
@@ -76,6 +77,7 @@ def remote_fixture(
     role: int = config_pb2.Config.DeviceConfig.Role.CLIENT,
     read_only: bool = False,
     rate_limit: RateLimitConfig | None = None,
+    reply_timeout: float = REPLY_TIMEOUT,
 ) -> Remote:
     iface = FakeInterface()
     clock = ManualClock()
@@ -94,7 +96,12 @@ def remote_fixture(
     fx = make_message_service(caller, statuses, rate_limit=rate_limit)
     answer_admin(iface, fx.acks)
     sender = RemoteAdminSender(
-        caller, fx.acks, fx.limiter, reply_timeout_seconds=REPLY_TIMEOUT, clock=clock
+        caller,
+        fx.acks,
+        fx.limiter,
+        reply_timeout_seconds=reply_timeout,
+        command_wait_seconds=REPLY_TIMEOUT,
+        clock=clock,
     )
     service = RemoteService(
         caller,
@@ -289,14 +296,15 @@ def test_set_favorite_gets_a_passkey_first_and_records_the_shadow_entry() -> Non
     assert rm.variants() == ["get_device_metadata_request", "set_favorite_node"]
     assert rm.sent[1]["data"].session_passkey == rm.node._passkey
     assert 0xA001 in rm.node.favorites
-    assert result.detail is not None and result.detail["remote_acknowledged"] is True
+    assert result.detail is not None and result.detail["remote_acknowledged"] is False
     assert result.changes[0].current is None and result.changes[0].new is True
     assert UNKNOWN_NODE_WARNING in result.warnings
     assert AUTO_FAVORITE_WARNING in result.warnings
+    assert any("Nodes do not acknowledge" in w for w in result.warnings)
     shadow = run(lambda: rm.service.list_favorites("gw", REMOTE_ID))
     entries = {(f.node, f.source, f.state) for f in shadow.favorites}
     assert entries == {
-        ("!0000a001", "service", "accepted"),
+        ("!0000a001", "service", "unconfirmed"),
         (f"!{GATEWAY_NUM:08x}", "auto_admin", "inferred"),
     }
     assert shadow.last_change_at is not None
@@ -348,9 +356,61 @@ def test_set_favorite_gets_a_new_passkey_once_when_the_node_lost_it() -> None:
     assert 0xA002 in rm.node.favorites
 
 
+def test_set_favorite_waits_only_the_command_wait_and_records_no_error() -> None:
+    # Silence is what success looks like, so the long reply timeout must not apply.
+    rm = remote_fixture(reply_timeout=30.0)
+
+    async def scenario() -> Any:
+        with anyio.fail_after(5):
+            await rm.service.set_favorite(
+                "gw", REMOTE_ID, "!0000a001", favorite=True, principal=None
+            )
+        return await rm.service.list_nodes("gw")
+
+    listed = run(scenario)
+
+    assert 0xA001 in rm.node.favorites
+    assert (listed.nodes[0].trust, listed.nodes[0].last_error) == ("trusted", None)
+
+
+def test_set_favorite_on_a_direct_neighbour_is_not_failed_by_max_retransmit() -> None:
+    rm = remote_fixture()
+    rm.node.direct = True
+
+    result = run(
+        lambda: rm.service.set_favorite("gw", REMOTE_ID, "!0000a001", favorite=True, principal=None)
+    )
+
+    assert result.status == "applied"
+    assert MAX_RETRANSMIT_WARNING in result.warnings
+    assert 0xA001 in rm.node.favorites
+    shadow = run(lambda: rm.service.list_favorites("gw", REMOTE_ID))
+    assert {f.node: f.state for f in shadow.favorites}["!0000a001"] == "unconfirmed"
+    listed = run(lambda: rm.service.list_nodes("gw"))
+    assert listed.nodes[0].last_error is None
+
+
+def test_late_max_retransmit_leaves_the_shadow_entry_alone() -> None:
+    rm = remote_fixture()
+    run(lambda: rm.service.probe("gw", REMOTE_ID, principal=None))
+    rm.node.direct = True
+    rm.node.hold = True
+
+    async def scenario() -> Any:
+        await rm.service.set_favorite("gw", REMOTE_ID, "!0000a001", favorite=True, principal=None)
+        rm.node.release()
+        await anyio.sleep(0.2)
+        return await rm.service.list_favorites("gw", REMOTE_ID)
+
+    after = run(lambda: with_late_recorder(rm.service, scenario))
+
+    assert {f.node: f.state for f in after.favorites}["!0000a001"] == "unconfirmed"
+
+
 def test_set_favorite_does_not_take_the_gateways_implicit_ack_as_acceptance() -> None:
     rm = remote_fixture()
     run(lambda: rm.service.probe("gw", REMOTE_ID, principal=None))
+    rm.node.acknowledges_commands = True
     rm.node.knows_gateway = False
 
     result = run(
@@ -417,8 +477,10 @@ def test_client_base_nodes_do_not_favorite_the_gateway() -> None:
 
 
 def test_late_favorite_ack_moves_the_shadow_entry_to_accepted() -> None:
+    # Firmware that sends the acknowledgement AdminModule intends to.
     rm = remote_fixture()
     run(lambda: rm.service.probe("gw", REMOTE_ID, principal=None))
+    rm.node.acknowledges_commands = True
     rm.node.hold = True
 
     async def scenario() -> Any:
@@ -436,7 +498,7 @@ def test_late_favorite_ack_moves_the_shadow_entry_to_accepted() -> None:
     result, before, after = run(lambda: with_late_recorder(rm.service, scenario))
 
     assert result.detail is not None and result.detail["remote_acknowledged"] is False
-    assert any("No acknowledgement" in w for w in result.warnings)
+    assert any("Nodes do not acknowledge" in w for w in result.warnings)
     states = {f.node: f.state for f in before.favorites}
     assert states["!0000a001"] == "unconfirmed"
     assert {f.node: f.state for f in after.favorites}["!0000a001"] == "accepted"

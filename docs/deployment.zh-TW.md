@@ -143,10 +143,17 @@ WSL 發行版內執行 Docker Engine，之後比照 Linux 設定。
 閘道節點的公鑰才能解密。缺少公鑰的遠端節點會直接丟棄封包、不回任何訊息，結果會是
 `no_response`。
 
-每個請求都要經 mesh 往返。多跳時回覆常要 30 秒以上，因此工具對每則訊息最多等待
-`remote_admin.reply_timeout_seconds`（預設 90 秒），變更最愛可能需要兩則訊息。
-MCP client 的工具逾時請設得比這更長。服務不會重送，由韌體自行重傳；逾時後五分鐘內
+每個請求都要經 mesh 往返。多跳時回覆常要 30 秒以上，因此工具對每個請求最多等待
+`remote_admin.reply_timeout_seconds`（預設 90 秒）。MCP client 的工具逾時請設得比
+這個時間再加上下面的指令等待時間更長。服務不會重送，由韌體自行重傳；逾時後五分鐘內
 到達的回覆，仍會記錄在 `remote_node_list` 與影子清單。
+
+遠端節點成功執行指令（例如變更最愛）後不會回覆，韌體只回覆拒絕。因此
+`remote_node_set_favorite` 等待 `remote_admin.command_wait_seconds`（預設 30 秒）
+看有沒有被拒絕，之後回報指令已送出，`remote_acknowledged` 為 false，影子清單項目為
+`unconfirmed`，這是正常結果。遠端節點就在閘道節點旁邊時，因為沒有節點確認收到封包，
+閘道節點也可能回報 `MAX_RETRANSMIT`，但指令可能已經執行，結果中會註明。因為要先取得
+session passkey，變更最愛可能需要兩個請求。
 
 - 遠端節點接受閘道節點的金鑰後，韌體會在該節點上把閘道節點設為最愛（角色為
   `CLIENT_BASE` 時除外）。

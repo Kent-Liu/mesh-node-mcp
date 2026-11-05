@@ -246,27 +246,29 @@ MCP 2026-07-28 協定版本改為無狀態設計，對本專案有以下影響�
 
 遠端節點以獨立的 `remote_*` 工具管理，不在既有工具加上指定遠端節點的參數。既有工具讀取的是 SDK 保存的閘道節點副本，寫入後同步更新副本、多個指令包成交易，高風險欄位也依閘道節點的連線方式判定，這些前提對遠端節點都不成立；另外分開也讓營運者能以 `disabled_tools` 整組停用遠端管理。
 
-韌體行為（`AdminModule`、`Router`，2.7.15）：
+韌體行為（`AdminModule`、`Router`，2.7.15，2.7.26 實機相同）：
 
 - 授權檢查依序為：回覆類訊息直接放行；舊式 `admin` channel（`admin_channel_enabled` 關閉時回 `NOT_AUTHORIZED`）；PKI 加密且送件者公鑰在 `security.admin_key` 的三個位置之一（不符時回 `ADMIN_PUBLIC_KEY_UNAUTHORIZED`）；其餘回 `NOT_AUTHORIZED`。get 請求同樣要通過授權，因此 `get_device_metadata_request` 可用來確認信任狀態。
 - 除了 get 請求，遠端的每個指令都要帶 session passkey，否則回 `ADMIN_BAD_SESSION_KEY`。passkey 為 8 位元組，從節點產生時起 300 秒內有效；收到 get 請求時若已產生超過 150 秒則換新，並附在 get 的回覆中。因此回覆中拿到的 passkey，從送出請求起算至少還有 150 秒可用。
 - 用戶端要求 PKI 加密而閘道節點的 NodeDB 沒有目標節點的 32 位元組公鑰（或閘道節點為 licensed 模式）時，閘道節點自己回 `PKI_FAILED`。目標節點不認得閘道節點的公鑰時解不開封包，直接丟棄，不回任何錯誤。
 - 對 PKI 請求的回覆同樣以 PKI 加密，因此設定區段中的秘密在空中傳輸時受保護。
+- 成功執行的指令不會有任何回覆：`AdminModule` 最後產生的無錯誤回覆因請求為 PKI 而被標成 PKI，但 `Router::perhapsEncode` 不以 PKI 加密 routing 封包，遇到要求 PKI 的 routing 封包回 `PKI_FAILED` 並丟棄；傳送層 ACK 則因已有模組回覆而略過（`AdminModule` 的註冊順序在 `RoutingModule` 之前）。授權與 passkey 檢查的錯誤在提早返回的分支送出，未標 PKI，會正常送回；`BAD_REQUEST` 這類在指令處理中產生的錯誤則同樣被丟棄。目標節點不回 ACK，閘道節點若沒聽到鄰居轉發，會重傳到放棄並回報 `MAX_RETRANSMIT`，但指令可能已執行。
 - 通過 PKI 授權後，目標節點會把管理端節點設為最愛（角色為 `CLIENT_BASE` 時除外）。
-- `set_favorite_node`、`remove_favorite_node` 只在目標節點的 NodeDB 有該節點時才變更，沒有時仍回覆接受；變更立即存檔，不重新開機。
+- `set_favorite_node`、`remove_favorite_node` 只在目標節點的 NodeDB 有該節點時才變更，沒有時不做任何事；變更立即存檔，不重新開機。
 - `begin_edit_settings` 沒有逾時，commit 遺失時節點會一直延後存檔與重新開機，因此遠端不使用編輯交易。
 
 官方 SDK 與 CLI（2.7.11）的做法：`--dest` 取得的 `Node` 與本機共用相同方法，`_sendAdmin` 對目標送出 `pkiEncrypted=True` 的封包並附上快取的 passkey；寫入前以 `ensureSessionKey()` 送 `SESSIONKEY_CONFIG` 的 get 請求取得 passkey。SDK 的 passkey 快取不會過期，CLI 等待回覆最多 300 秒且不重送，並拒絕對遠端節點整份匯入或匯出設定。
 
 服務的做法（`services/remote_admin.py`、`services/remote.py`）：
 
-- 封包以 `pki_encrypted`、channel 0 送往目標節點，要求 ACK 與回應，只送一次（韌體負責重傳）；等待時間為 `remote_admin.reply_timeout_seconds`（預設 90 秒）。
+- 封包以 `pki_encrypted`、channel 0 送往目標節點，要求 ACK 與回應，只送一次（韌體負責重傳）；get 請求等待 `remote_admin.reply_timeout_seconds`（預設 90 秒），指令只等可能的拒絕，等待 `remote_admin.command_wait_seconds`（預設 30 秒）。
 - 送出前在閘道節點上檢查：目標不是閘道節點本身、閘道節點有私鑰且不是 licensed 模式、NodeDB 有目標節點的公鑰。缺少公鑰時不發送，直接回報 `remote_key_unknown`。
 - 回覆依來源判斷：目標節點的 routing 錯誤為節點拒絕，`ADMIN_PUBLIC_KEY_UNAUTHORIZED`、`NOT_AUTHORIZED` 轉為 `remote_not_trusted`；其他節點（通常是閘道節點自己）的 routing 錯誤表示送不到或無法加密，`PKI_FAILED` 轉為 `remote_key_unknown`，其餘轉為 `remote_unreachable`；閘道節點自己回的無錯誤 routing 只是 implicit ACK，不代表目標收到。
 - passkey 由服務自行快取並記錄請求送出時間，120 秒內重複使用，超過就以 `get_device_metadata_request` 重新取得，同時更新韌體版本（F-29）。寫入收到 `ADMIN_BAD_SESSION_KEY` 時重新取得一次再送。
 - 寫入前要求目標韌體版本已知且不低於 2.7.15；版本取自最近一次裝置資訊，passkey 仍有效但沒有版本時也會重新查詢。
 - 每個送出的封包各自取得一次 mesh 速率限制額度；閘道節點唯讀時拒絕。查詢工具不寫入節點，但會在 mesh 上發送，因此風險等級為 `write`，並寫入稽核紀錄。
-- 逾時的請求交給背景工作繼續等，送出後 5 分鐘內到達的回覆仍更新可管理節點清單；最愛變更的項目由「未確認」改為「已接受」，收到錯誤則回復為變更前的項目。
+- 指令等待時間內沒有拒絕，即視為已送出，影子清單記為「未確認」；指令收到閘道節點的 `MAX_RETRANSMIT` 時同樣記為「未確認」並提醒，不當成送不到，且這兩種情況都不記為最後錯誤。`PKI_FAILED` 等閘道節點未送出的錯誤仍是失敗。
+- 逾時的請求交給背景工作繼續等，送出後 5 分鐘內到達的回覆仍更新可管理節點清單；最愛變更收到目標節點的拒絕時回復為變更前的項目，收到接受（會回覆的韌體）時改為「已接受」，閘道節點的 `MAX_RETRANSMIT` 不改變項目。
 - 可管理節點清單（`remote_nodes`）以閘道節點的 node num 與公鑰為鍵：信任是對閘道節點的金鑰對而言，閘道節點換金鑰後舊的信任狀態不再適用，清單只列出目前金鑰的項目，並回報其他金鑰留下的筆數。信任狀態：收到授權通過的回覆（包括 `ADMIN_BAD_SESSION_KEY`，passkey 檢查在授權之後）為 `trusted`；被拒絕授權為 `not_trusted`；尚未有結論為 `unknown`。送不到與逾時不改變信任狀態，只記錄為最後錯誤。
 - 影子清單（`remote_favorites`、`remote_favorite_snapshots`）屬於節點（node num），不屬於閘道節點。查詢時先以每個已連線閘道節點自身的 NodeDB 更新其快照（直連快照取代該節點先前所有項目），再加上之後經由服務的變更。信任狀態第一次變為 `trusted` 且已知目標角色不是 `CLIENT_BASE` 時，記錄一筆「推斷」的項目（管理端閘道節點），並在結果中提醒。
 
@@ -434,6 +436,7 @@ webhooks:
 
 remote_admin:
   reply_timeout_seconds: 90
+  command_wait_seconds: 30
 
 storage:
   path: /data/mesh-node-mcp.db

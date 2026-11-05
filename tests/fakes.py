@@ -559,8 +559,10 @@ REMOTE_PUBLIC_KEY = bytes(range(64, 96))
 
 class FakeRemoteNode:
     """A node reached over the mesh, answering admin messages like AdminModule in
-    firmware 2.7.15: admin key check first, then the session passkey for anything
-    but get requests. `clock` stands for the node's uptime in seconds.
+    firmware 2.7.15 to 2.7.26: admin key check first, then the session passkey for
+    anything but get requests. A command it carries out gets no reply at all
+    unless `acknowledges_commands` is set. `clock` stands for the node's uptime
+    in seconds.
     """
 
     def __init__(
@@ -590,6 +592,11 @@ class FakeRemoteNode:
         self.knows_gateway = True
         # False: no node acknowledges the packet and the gateway gives up.
         self.reachable = True
+        # True: a neighbour of the gateway, so no relay gives an implicit ACK and
+        # the gateway reports MAX_RETRANSMIT for packets the node does not answer.
+        self.direct = False
+        # True: commands get the NONE reply AdminModule means to send.
+        self.acknowledges_commands = False
         # True: answers wait in `held` until release(), as on a slow multi-hop path.
         self.hold = False
         self.held: list[Callable[[], None]] = []
@@ -706,16 +713,22 @@ def _deliver_remote(
     if remote is None or not remote.reachable:
         routing(own_num, "MAX_RETRANSMIT")
         return
-    # A neighbour was heard relaying it: an implicit ACK from the gateway itself.
-    routing(own_num, "NONE")
+    if not remote.direct:
+        # A neighbour was heard relaying it: an implicit ACK from the gateway itself.
+        routing(own_num, "NONE")
     if not remote.knows_gateway:
+        if remote.direct:
+            routing(own_num, "MAX_RETRANSMIT")
         return
     sender_key = bytes(iface.localNode.localConfig.security.public_key)
 
     def deliver() -> None:
         reason, response = remote.handle(call["data"], sender_key, own_num)
         if response is None:
-            routing(remote.num, reason)
+            if reason != "NONE" or remote.acknowledges_commands:
+                routing(remote.num, reason)
+            elif remote.direct:
+                routing(own_num, "MAX_RETRANSMIT")
             return
         answer = {
             "from": remote.num,
@@ -856,7 +869,13 @@ def make_fixture(
         remote=RemoteService(
             caller,
             source,
-            RemoteAdminSender(caller, fixture.acks, fixture.limiter, reply_timeout_seconds=1.0),
+            RemoteAdminSender(
+                caller,
+                fixture.acks,
+                fixture.limiter,
+                reply_timeout_seconds=1.0,
+                command_wait_seconds=1.0,
+            ),
             fixture.runner,
             fixture.database,
             AuditLog(fixture.database),

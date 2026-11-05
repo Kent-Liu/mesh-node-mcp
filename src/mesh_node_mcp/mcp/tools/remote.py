@@ -30,7 +30,7 @@ Remote nodes are reached over LoRa: the gateway sends a PKI encrypted admin
 message, and the node only accepts it when the gateway's public key is one of
 its admin keys (remote_admin_key_info explains the setup). Answers over several
 hops often take 30 seconds or more; the service waits up to the configured
-reply timeout (90 seconds by default) per message and never resends."""
+reply timeout (90 seconds by default) per request and never resends."""
 
 _TRANSMIT_RISK = """\
 Risk: write. Transmits on the mesh and uses shared airtime; rate limited per
@@ -89,9 +89,13 @@ sent, because the shadow list can be out of date.
 
 Before the first command, and again once its session passkey is two minutes
 old, the service asks the node for its device metadata, so a call can take two
-round trips; it refuses nodes on firmware older than 2.7.15. A result whose
-detail shows remote_acknowledged false may still have reached the node; a late
-acknowledgement within 5 minutes updates the shadow list.
+round trips; it refuses nodes on firmware older than 2.7.15.
+
+Nodes never acknowledge a command they carried out; only refusals come back.
+So the call waits for a refusal for the configured command wait (30 seconds by
+default), then reports the command as sent with remote_acknowledged false and
+records it as unconfirmed. That is the normal outcome, not an error. A refusal
+within 5 minutes reverts the shadow list entry.
 
 {_REMOTE_NOTE}
 

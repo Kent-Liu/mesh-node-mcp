@@ -190,7 +190,7 @@ with its default. The main sections:
 | `safety` | Global `read_only`, `disabled_tools`, confirmation lifetime, mesh rate limit, `expose_channel_keys` |
 | `discovery` | Largest scan range (default /22), concurrency and timeout |
 | `webhooks` | `allow_private_targets`, for local development only |
-| `remote_admin` | How long the `remote_*` tools wait for each answer (90 seconds by default) |
+| `remote_admin` | How long the `remote_*` tools wait for each answer (90 seconds by default) and for a refusal of a command (30 seconds by default) |
 | `storage` | Database path and how long messages, watch list samples and webhook failures are kept |
 | `logging` | Level and `text` or `json` output |
 
