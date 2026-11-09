@@ -101,7 +101,7 @@ TLS 的反向代理連線，不要把 8080 port 直接開放到網際網路。
 | `message_list` | read | 收到與送出的訊息 |
 | `watch_add` | write | 保存某個節點送來的資料，供趨勢查詢 |
 | `watch_remove` | write | 停止保存某個節點的封包 |
-| `watch_list` | read | 監看中的節點、已保存的樣本數與涵蓋期間 |
+| `watch_list` | read | 監看中的節點與健康摘要：是否仍在 NodeDB、最後聽到、電量與供電來源、時窗內依路徑的封包數與電量變化 |
 | `watch_history` | read | 監看節點的歷史：欄位趨勢或原始樣本 |
 | `webhook_set` | write | 註冊此 token 的 https 端點、簽章金鑰與選填的 Authorization header |
 | `webhook_remove` | write | 移除此 token 的端點與其所有訂閱 |

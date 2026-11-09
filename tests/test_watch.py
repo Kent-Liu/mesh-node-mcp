@@ -1,5 +1,6 @@
 """The watch list, the samples kept for it, and retention."""
 
+import time
 from typing import Any
 
 import anyio
@@ -148,7 +149,8 @@ class Recorded:
     """A watch service, its in-memory list and a database, wired as the app does."""
 
     def __init__(self) -> None:
-        caller = DirectCaller({"gw": FakeInterface()})
+        self.iface = FakeInterface()
+        caller = DirectCaller({"gw": self.iface})
         _, fixture = make_fixture(caller)
         self.database = fixture.database
         self.watched = WatchSet()
@@ -282,6 +284,140 @@ def test_samples_are_counted_per_entry_and_survive_removal() -> None:
         await watch.remove("gw", RELAY_ID)
         # Taking a node off the list keeps what was already stored.
         assert len(setup.rows()) == 1
+
+    anyio.run(body)
+
+
+def battery_event(packet_id: int, battery: int, *, mqtt: bool = False) -> MeshEvent:
+    event = telemetry_event("gw", packet_id=packet_id, battery=battery)
+    if mqtt:
+        event.data["packet"]["viaMqtt"] = True
+    return event
+
+
+def test_list_reports_health_over_the_window() -> None:
+    setup = Recorded()
+
+    async def body() -> None:
+        await setup.watch.add("gw", RELAY_ID)
+        await setup.drain(
+            [
+                battery_event(1, 90),
+                battery_event(2, 85, mqtt=True),
+                battery_event(3, 80),
+            ]
+        )
+        listed = await setup.watch.list_entries("gw", since_hours=24)
+        assert listed.window_hours == 24
+        entry = listed.entries[0]
+        assert (entry.window_samples, entry.window_lora, entry.window_mqtt) == (3, 2, 1)
+        assert entry.battery_percent == 80 and entry.external_power is False
+        assert entry.battery_change == -10
+        assert entry.battery_updated_at is not None
+        assert entry.nodedb_present is True
+
+    anyio.run(body)
+
+
+def test_external_power_is_reported_and_left_out_of_the_battery_change() -> None:
+    setup = Recorded()
+
+    async def body() -> None:
+        await setup.watch.add("gw", RELAY_ID)
+        await setup.drain([battery_event(1, 90), battery_event(2, 70), battery_event(3, 101)])
+        entry = (await setup.watch.list_entries("gw")).entries[0]
+        assert entry.battery_percent is None and entry.external_power is True
+        assert entry.battery_change == -20
+
+    anyio.run(body)
+
+
+def test_samples_older_than_the_window_do_not_count() -> None:
+    setup = Recorded()
+
+    async def body() -> None:
+        await setup.watch.add("gw", RELAY_ID)
+        old = sample_from_packet(
+            "gw",
+            "telemetry",
+            packet({"telemetry": {"deviceMetrics": {"batteryLevel": 50}}}, id=9),
+            int(time.time()) - 5 * 3600,
+        )
+        assert old is not None
+        await setup.database.run(lambda conn: insert_sample(conn, old))
+        await setup.drain([battery_event(1, 90)])
+        entry = (await setup.watch.list_entries("gw", since_hours=1)).entries[0]
+        assert entry.window_samples == 1 and entry.battery_change is None
+        assert entry.samples == 2
+
+    anyio.run(body)
+
+
+def test_name_and_last_contact_survive_the_node_leaving_the_nodedb() -> None:
+    setup = Recorded()
+
+    async def body() -> None:
+        await setup.watch.add("gw", RELAY_ID)
+        await setup.drain([battery_event(1, 90)])
+        present = (await setup.watch.list_entries("gw")).entries[0]
+        assert present.nodedb_present is True and present.name == "Ridge Relay"
+
+        del setup.iface.nodes[RELAY_ID]
+        del setup.iface.nodesByNum[RELAY]
+        gone = (await setup.watch.list_entries("gw")).entries[0]
+        assert gone.nodedb_present is False
+        assert gone.name == "Ridge Relay"
+        assert gone.last_heard == gone.last_sample
+        assert gone.via_mqtt is None
+
+    anyio.run(body)
+
+
+def test_a_name_missing_from_an_older_entry_is_filled_in_from_the_nodedb() -> None:
+    setup = Recorded()
+
+    async def body() -> None:
+        await setup.watch.add("gw", RELAY_ID)
+        await setup.database.run(
+            lambda conn: conn.execute("UPDATE watch_list SET long_name = NULL")
+        )
+        assert (await setup.watch.list_entries("gw")).entries[0].name == "Ridge Relay"
+        del setup.iface.nodes[RELAY_ID]
+        del setup.iface.nodesByNum[RELAY]
+        assert (await setup.watch.list_entries("gw")).entries[0].name == "Ridge Relay"
+
+    anyio.run(body)
+
+
+def test_a_node_info_packet_refreshes_the_stored_name() -> None:
+    setup = Recorded()
+
+    async def body() -> None:
+        await setup.watch.add("gw", RELAY_ID)
+        info = MeshEvent(
+            "gw",
+            "meshtastic.receive.user",
+            {"packet": packet({"user": {"longName": "Ridge Relay 2", "shortName": "RR2"}}, id=5)},
+        )
+        await setup.drain([info])
+        del setup.iface.nodes[RELAY_ID]
+        del setup.iface.nodesByNum[RELAY]
+        entry = (await setup.watch.list_entries("gw")).entries[0]
+        assert entry.name == "Ridge Relay 2"
+
+    anyio.run(body)
+
+
+def test_a_node_never_heard_has_no_health_to_report() -> None:
+    setup = Recorded()
+
+    async def body() -> None:
+        await setup.watch.add("gw", "!0000dead", label="to deploy")
+        entry = (await setup.watch.list_entries("gw")).entries[0]
+        assert entry.name is None and entry.nodedb_present is False
+        assert entry.last_heard is None and entry.battery_percent is None
+        assert entry.external_power is False and entry.battery_change is None
+        assert entry.window_samples == 0 and entry.window_lora == 0
 
     anyio.run(body)
 

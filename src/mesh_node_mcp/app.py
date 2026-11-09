@@ -95,6 +95,7 @@ async def serve(config: AppConfig) -> None:
         runner,
         watched,
         retention_days=config.storage.watch_retention_days,
+        heard=heard,
     )
     samples = SampleRecorder(database, watched)
     manager.add_listener(samples.on_event)

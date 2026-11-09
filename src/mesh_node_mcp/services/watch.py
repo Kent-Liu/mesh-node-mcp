@@ -32,7 +32,14 @@ from mesh_node_mcp.services.access import (
     call_gateway,
     lookup_status,
 )
-from mesh_node_mcp.services.nodes import resolve_node, snake_case, snapshot_nodes
+from mesh_node_mcp.services.nodes import (
+    HeardTracker,
+    battery_fields,
+    node_detail,
+    resolve_node,
+    snake_case,
+    snapshot_nodes,
+)
 from mesh_node_mcp.services.operations import OperationPlan, OperationResult, OperationRunner
 from mesh_node_mcp.storage.database import Database
 from mesh_node_mcp.storage.repositories import (
@@ -46,6 +53,8 @@ from mesh_node_mcp.storage.repositories import (
     insert_watch_entry,
     list_watch_entries,
     query_samples,
+    update_watch_name,
+    watch_stats,
     watched_nodes,
 )
 
@@ -146,6 +155,13 @@ class SampleRecorder:
             async for record in self._receive:
                 try:
                     await self._database.run(lambda conn, r=record: insert_sample(conn, r))
+                    name = record.payload.get("long_name") if record.kind == "nodeinfo" else None
+                    if isinstance(name, str) and name:
+                        await self._database.run(
+                            lambda conn, r=record, n=name: update_watch_name(
+                                conn, r.gateway_id, r.node_num, n
+                            )
+                        )
                 except Exception:
                     logger.exception(
                         "failed to store a %s sample from %s", record.kind, record.gateway_id
@@ -218,16 +234,51 @@ class WatchEntryItem(BaseModel):
     gateway: str
     node: str
     node_num: int
-    name: str | None = Field(default=None, description="Long name, when the node is in the NodeDB")
+    name: str | None = Field(
+        default=None,
+        description="Long name; the last one seen when the node is no longer in the NodeDB",
+    )
     label: str | None = Field(default=None, description="Note given when the node was added")
     since: datetime = Field(description="When the node was put on the list")
     samples: int = Field(description="Packets stored for this node")
     first_sample: datetime | None = None
     last_sample: datetime | None = None
+    nodedb_present: bool | None = Field(
+        default=None,
+        description="Whether the gateway's NodeDB holds the node; null when the gateway is offline",
+    )
+    last_heard: datetime | None = Field(
+        default=None,
+        description=(
+            "Newest of the gateway's last packet from the node and the newest stored sample"
+        ),
+    )
+    via_mqtt: bool | None = Field(
+        default=None, description="Whether the last packet came through MQTT; null if unknown"
+    )
+    battery_percent: int | None = Field(
+        default=None, description="From the newest stored device telemetry; null on external power"
+    )
+    external_power: bool = False
+    voltage: float | None = None
+    battery_updated_at: datetime | None = Field(
+        default=None, description="When the newest stored device telemetry was received"
+    )
+    battery_change: int | None = Field(
+        default=None,
+        description=(
+            "Battery percent at the end of the window minus the start, external power "
+            "excluded; null without at least two readings"
+        ),
+    )
+    window_samples: int = Field(description="Samples stored within the window")
+    window_lora: int = Field(description="Of those, received over radio")
+    window_mqtt: int = Field(description="Of those, received through MQTT")
 
 
 class WatchListResult(BaseModel):
     entries: list[WatchEntryItem]
+    window_hours: int = Field(description="Period the window_* and battery_change figures cover")
     retention_days: int = Field(description="How long samples are kept")
     kinds: list[str] = Field(description="Packet types stored for these nodes")
 
@@ -296,7 +347,9 @@ class WatchService:
         watched: WatchSet,
         *,
         retention_days: int,
+        heard: HeardTracker | None = None,
     ) -> None:
+        self._heard = heard or HeardTracker()
         self._caller = caller
         self._statuses = statuses
         self._database = database
@@ -351,6 +404,7 @@ class WatchService:
                 label=label,
                 created_at=int(time.time()),
                 principal=principal,
+                long_name=resolved["name"],
             )
             await self._database.run(lambda conn: insert_watch_entry(conn, entry))
             self._watched.add(gateway, num)
@@ -414,29 +468,99 @@ class WatchService:
             check_writable=False,
         )
 
-    async def list_entries(self, gateway: str | None = None) -> WatchListResult:
+    async def list_entries(
+        self, gateway: str | None = None, *, since_hours: int = 24
+    ) -> WatchListResult:
         if gateway is not None:
             lookup_status(self._statuses, gateway)
         stored = await self._database.run(lambda conn: list_watch_entries(conn, gateway_id=gateway))
-        names = await self._names({entry.gateway_id for entry in stored})
+        nodedbs = await self._nodedbs({entry.gateway_id for entry in stored})
+        since = int(time.time()) - since_hours * 3600
         return WatchListResult(
-            entries=[
-                WatchEntryItem(
-                    gateway=entry.gateway_id,
-                    node=entry.node_id,
-                    node_num=entry.node_num,
-                    name=names.get((entry.gateway_id, entry.node_num)),
-                    label=entry.label,
-                    since=_moment(entry.created_at) or datetime.fromtimestamp(0, UTC),
-                    samples=entry.samples,
-                    first_sample=_moment(entry.first_sample),
-                    last_sample=_moment(entry.last_sample),
-                )
-                for entry in stored
-            ],
+            entries=[await self._entry_item(e, nodedbs.get(e.gateway_id), since) for e in stored],
+            window_hours=since_hours,
             retention_days=self._retention_days,
             kinds=sorted(set(SAMPLE_KINDS.values())),
         )
+
+    async def _entry_item(
+        self,
+        entry: WatchEntry,
+        nodedb: tuple[dict[int, dict[str, Any]], int] | None,
+        since: int,
+    ) -> WatchEntryItem:
+        stats = await self._database.run(
+            lambda conn: watch_stats(conn, entry.gateway_id, entry.node_num, since)
+        )
+        raw = None if nodedb is None else nodedb[0].get(entry.node_num)
+        current = None
+        if raw is not None and nodedb is not None:
+            heard = self._heard.snapshot(entry.gateway_id).get(entry.node_num)
+            current = node_detail(raw, nodedb[1], heard)
+
+        name = entry.long_name
+        if current is not None and current.long_name and current.long_name != entry.long_name:
+            name = current.long_name
+            await self._database.run(
+                lambda conn: update_watch_name(conn, entry.gateway_id, entry.node_num, name)
+            )
+
+        # The stored sample times are this service's clock, the NodeDB's the gateway
+        # node's; both are close enough to pick the newer.
+        heard_times = [
+            t for t in (_moment(entry.last_sample), current.last_heard if current else None) if t
+        ]
+        if stats.battery_level is not None:
+            percent, external = battery_fields(stats.battery_level)
+        elif current is not None:
+            percent, external = current.battery_percent, current.external_power
+        else:
+            percent, external = None, False
+        change = (
+            stats.battery_last - stats.battery_first
+            if stats.battery_readings >= 2
+            and stats.battery_first is not None
+            and stats.battery_last is not None
+            else None
+        )
+        return WatchEntryItem(
+            gateway=entry.gateway_id,
+            node=entry.node_id,
+            node_num=entry.node_num,
+            name=name,
+            label=entry.label,
+            since=_moment(entry.created_at) or datetime.fromtimestamp(0, UTC),
+            samples=entry.samples,
+            first_sample=_moment(entry.first_sample),
+            last_sample=_moment(entry.last_sample),
+            nodedb_present=None if nodedb is None else current is not None,
+            last_heard=max(heard_times, default=None),
+            via_mqtt=current.via_mqtt if current is not None else None,
+            battery_percent=percent,
+            external_power=external,
+            voltage=stats.voltage,
+            battery_updated_at=_moment(stats.battery_time),
+            battery_change=change,
+            window_samples=stats.window_samples,
+            window_lora=stats.window_lora,
+            window_mqtt=stats.window_mqtt,
+        )
+
+    async def _nodedbs(
+        self, gateways: set[str]
+    ) -> dict[str, tuple[dict[int, dict[str, Any]], int]]:
+        """Each reachable gateway's NodeDB by node number, with its own node number."""
+        found: dict[str, tuple[dict[int, dict[str, Any]], int]] = {}
+        for gateway in sorted(gateways):
+            try:
+                nodes, own_num = await call_gateway(self._caller, gateway, snapshot_nodes)
+            except ToolFailure:
+                continue
+            found[gateway] = (
+                {int(node["num"]): node for node in nodes.values() if "num" in node},
+                own_num,
+            )
+        return found
 
     async def _resolve(self, gateway: str, ref: str) -> tuple[int, str | None]:
         """Node number and long name. A node id or number needs no NodeDB entry.

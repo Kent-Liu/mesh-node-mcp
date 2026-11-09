@@ -48,8 +48,20 @@ Risk: write. Changes what the service stores; recorded in the audit log.
 """
 
 WATCH_LIST_DESCRIPTION = """\
-List the watched nodes, with how many samples are stored for each and the time
-span they cover. Without `gateway`, the lists of all gateways are returned.
+List the watched nodes with a health summary of each, in one call. Without
+`gateway`, the lists of all gateways are returned.
+
+Per node: how many samples are stored and the time span they cover; whether the
+gateway's NodeDB still holds the node (nodedb_present, null when the gateway is
+offline); name (the last one seen once the node left the NodeDB); last_heard,
+the newest of the gateway's last packet and the newest stored sample; via_mqtt
+for the last packet; and the newest stored device telemetry as battery_percent,
+voltage and battery_updated_at. battery_percent is null on external power
+(external_power is true). Over the last `since_hours` hours it reports
+window_samples split into window_lora and window_mqtt by the path each packet
+took, and battery_change, the battery percent at the end minus the start
+(external power excluded). All times are UTC. A node never heard has zero samples
+and null readings.
 
 Risk: read-only. Does not transmit on the mesh.
 """
@@ -128,9 +140,12 @@ def register(tools: ToolRegistrar, service: WatchService) -> None:
     @tools.tool(WATCH_LIST)
     async def watch_list(
         gateway: Annotated[str | None, Field(description="Only this gateway's list")] = None,
+        since_hours: Annotated[
+            int, Field(ge=1, le=2160, description="Period for the window and battery figures")
+        ] = 24,
     ) -> WatchListResult:
         with reported_failures():
-            return await service.list_entries(gateway)
+            return await service.list_entries(gateway, since_hours=since_hours)
 
     @tools.tool(WATCH_HISTORY)
     async def watch_history(

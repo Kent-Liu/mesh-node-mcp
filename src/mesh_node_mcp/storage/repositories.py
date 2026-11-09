@@ -366,6 +366,7 @@ class WatchEntry:
     label: str | None = None
     created_at: int = 0
     principal: str | None = None
+    long_name: str | None = None
     samples: int = 0
     first_sample: int | None = None
     last_sample: int | None = None
@@ -376,8 +377,8 @@ def insert_watch_entry(conn: sqlite3.Connection, entry: WatchEntry) -> bool:
     cursor = conn.execute(
         """
         INSERT OR IGNORE INTO watch_list (
-            gateway_id, node_num, node_id, label, created_at, principal
-        ) VALUES (?, ?, ?, ?, ?, ?)
+            gateway_id, node_num, node_id, label, created_at, principal, long_name
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
         (
             entry.gateway_id,
@@ -386,6 +387,7 @@ def insert_watch_entry(conn: sqlite3.Connection, entry: WatchEntry) -> bool:
             entry.label,
             entry.created_at,
             entry.principal,
+            entry.long_name,
         ),
     )
     return cursor.rowcount == 1
@@ -398,6 +400,83 @@ def delete_watch_entry(conn: sqlite3.Connection, gateway_id: str, node_num: int)
             (gateway_id, node_num),
         ).rowcount
         > 0
+    )
+
+
+def update_watch_name(
+    conn: sqlite3.Connection, gateway_id: str, node_num: int, long_name: str
+) -> None:
+    conn.execute(
+        "UPDATE watch_list SET long_name = ? WHERE gateway_id = ? AND node_num = ?"
+        " AND long_name IS NOT ?",
+        (long_name, gateway_id, node_num, long_name),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class WatchStats:
+    window_samples: int
+    window_lora: int
+    window_mqtt: int
+    battery_time: int | None
+    battery_level: int | None
+    voltage: float | None
+    battery_first: int | None
+    battery_last: int | None
+    battery_readings: int
+
+
+def watch_stats(conn: sqlite3.Connection, gateway_id: str, node_num: int, since: int) -> WatchStats:
+    """What the stored samples say about one node: path mix and battery."""
+    where = "gateway_id = ? AND node_num = ?"
+    window = conn.execute(
+        f"""
+        SELECT COUNT(*) AS n, COALESCE(SUM(via_mqtt = 0), 0) AS lora,
+               COALESCE(SUM(via_mqtt = 1), 0) AS mqtt
+        FROM node_samples WHERE {where} AND time >= ?
+        """,
+        (gateway_id, node_num, since),
+    ).fetchone()
+    battery = f"{where} AND kind = 'telemetry' AND variant = 'device'"
+    level = "json_extract(payload, '$.battery_level')"
+    latest = conn.execute(
+        f"""
+        SELECT time, {level} AS level, json_extract(payload, '$.voltage') AS voltage
+        FROM node_samples WHERE {battery} AND {level} IS NOT NULL
+        ORDER BY time DESC, id DESC LIMIT 1
+        """,
+        (gateway_id, node_num),
+    ).fetchone()
+
+    def end_of_window(order: str) -> int | None:
+        # 101 marks external power and says nothing about the battery.
+        row = conn.execute(
+            f"""
+            SELECT {level} AS level FROM node_samples
+            WHERE {battery} AND time >= ? AND {level} BETWEEN 0 AND 100
+            ORDER BY time {order}, id {order} LIMIT 1
+            """,
+            (gateway_id, node_num, since),
+        ).fetchone()
+        return None if row is None else int(row["level"])
+
+    readings = conn.execute(
+        f"""
+        SELECT COUNT(*) FROM node_samples
+        WHERE {battery} AND time >= ? AND {level} BETWEEN 0 AND 100
+        """,
+        (gateway_id, node_num, since),
+    ).fetchone()[0]
+    return WatchStats(
+        window_samples=int(window["n"]),
+        window_lora=int(window["lora"]),
+        window_mqtt=int(window["mqtt"]),
+        battery_time=None if latest is None else int(latest["time"]),
+        battery_level=None if latest is None else int(latest["level"]),
+        voltage=None if latest is None or latest["voltage"] is None else float(latest["voltage"]),
+        battery_first=end_of_window("ASC"),
+        battery_last=end_of_window("DESC"),
+        battery_readings=int(readings),
     )
 
 
@@ -429,6 +508,7 @@ def list_watch_entries(
             label=row["label"],
             created_at=row["created_at"],
             principal=row["principal"],
+            long_name=row["long_name"],
             samples=int(row["samples"]),
             first_sample=row["first_sample"],
             last_sample=row["last_sample"],

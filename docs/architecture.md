@@ -284,7 +284,7 @@ SQLite 資料庫位於 `/data/mesh-node-mcp.db`（WAL 模式）。服務共用�
 | `gateways` | 透過 MCP 動態新增的閘道節點（C-3），欄位與設定檔的閘道節點項目相同 |
 | `gateway_stops` | 手動停止的閘道節點（C-10），有資料列即表示停止 |
 | `config_backups` | 節點設定快照（S-4），含私鑰、Wi-Fi 密碼、channel 與 MQTT 金鑰 |
-| `watch_list` | 各閘道節點的監看名單（W-1） |
+| `watch_list` | 各閘道節點的監看名單（W-1），含節點最後已知的名稱（W-7） |
 | `node_samples` | 監看節點的封包樣本（W-2），依保留天數定期清除 |
 | `arrival_buckets` | 每個閘道節點、每個節點、每 10 分鐘一格的收包次數，分無線電與 MQTT 兩種路徑；依 `storage.arrival_retention_days` 定期清除 |
 | `webhook_endpoints` | 各 token 的 webhook 端點（E-1），含簽章金鑰、選填的 Authorization 值與最近一次派送結果 |

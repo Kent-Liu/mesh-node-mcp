@@ -255,4 +255,10 @@ CREATE TABLE arrival_buckets (
 CREATE INDEX arrival_buckets_by_bucket ON arrival_buckets (bucket);
 """
 
-MIGRATIONS: tuple[str, ...] = (_V1, _V2, _V3, _V4, _V5, _V6, _V7, _V8, _V9)
+_V10 = """
+-- Last known long name of a watched node, so the list can still name a node
+-- that has dropped out of the gateway's NodeDB.
+ALTER TABLE watch_list ADD COLUMN long_name TEXT;
+"""
+
+MIGRATIONS: tuple[str, ...] = (_V1, _V2, _V3, _V4, _V5, _V6, _V7, _V8, _V9, _V10)
