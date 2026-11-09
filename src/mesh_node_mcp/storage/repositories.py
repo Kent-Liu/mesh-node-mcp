@@ -565,6 +565,9 @@ def insert_sample(conn: sqlite3.Connection, record: SampleRecord) -> bool:
     return cursor.rowcount == 1
 
 
+ARRIVAL_BUCKET_SECONDS = 600
+
+
 def upsert_arrivals(
     conn: sqlite3.Connection, gateway_id: str, rows: list[tuple[int, int, int, int]]
 ) -> None:
@@ -604,7 +607,14 @@ def arrival_counts(
 
 
 def delete_arrivals_before(conn: sqlite3.Connection, cutoff: int) -> int:
-    return conn.execute("DELETE FROM arrival_buckets WHERE bucket < ?", (cutoff,)).rowcount
+    """Delete only buckets that end by the cutoff.
+
+    A window starts at the bucket holding its start time; dropping the bucket the
+    cutoff falls in would leave a window as long as the retention incomplete.
+    """
+    return conn.execute(
+        "DELETE FROM arrival_buckets WHERE bucket + ? <= ?", (ARRIVAL_BUCKET_SECONDS, cutoff)
+    ).rowcount
 
 
 def delete_arrivals_for_gateway(conn: sqlite3.Connection, gateway_id: str) -> None:

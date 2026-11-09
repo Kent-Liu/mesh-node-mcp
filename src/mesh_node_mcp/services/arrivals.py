@@ -13,6 +13,7 @@ most the last minute.
 from __future__ import annotations
 
 import logging
+import sqlite3
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -22,6 +23,7 @@ import anyio
 from mesh_node_mcp.gateway.events import MeshEvent
 from mesh_node_mcp.storage.database import Database
 from mesh_node_mcp.storage.repositories import (
+    ARRIVAL_BUCKET_SECONDS,
     arrival_counts,
     delete_arrivals_for_gateway,
     upsert_arrivals,
@@ -29,7 +31,7 @@ from mesh_node_mcp.storage.repositories import (
 
 logger = logging.getLogger(__name__)
 
-BUCKET_SECONDS = 600
+BUCKET_SECONDS = ARRIVAL_BUCKET_SECONDS
 FLUSH_INTERVAL_SECONDS = 60
 
 
@@ -47,6 +49,9 @@ class ArrivalIndex:
         self._clock = clock
         # (gateway, node, bucket) -> [radio, mqtt], not yet written.
         self._pending: dict[tuple[str, int, int], list[int]] = {}
+        # Bumped when a gateway is removed. A flush compares it inside the database
+        # call, so counts taken before the removal are not written back after it.
+        self._generations: dict[str, int] = {}
 
     def on_event(self, event: MeshEvent) -> None:
         if not event.topic.startswith("meshtastic.receive"):
@@ -65,10 +70,18 @@ class ArrivalIndex:
         for (gateway, num, bucket), (lora, mqtt) in pending.items():
             by_gateway.setdefault(gateway, []).append((num, bucket, lora, mqtt))
         for gateway, rows in by_gateway.items():
+            generation = self._generations.get(gateway, 0)
+
+            def write(conn: sqlite3.Connection, g: str = gateway, r=rows, n: int = generation):
+                if self._generations.get(g, 0) == n:
+                    upsert_arrivals(conn, g, r)
+
             try:
-                await self._database.run(lambda c, g=gateway, r=rows: upsert_arrivals(c, g, r))
+                await self._database.run(write)
             except Exception:
                 logger.exception("failed to store arrival counts for %s", gateway)
+                if self._generations.get(gateway, 0) != generation:
+                    continue
                 for num, bucket, lora, mqtt in rows:
                     counts = self._pending.setdefault((gateway, num, bucket), [0, 0])
                     counts[0] += lora
@@ -98,5 +111,6 @@ class ArrivalIndex:
         return ArrivalWindow(counts=counts, complete=oldest is not None and oldest <= first)
 
     async def forget_gateway(self, gateway_id: str) -> None:
+        self._generations[gateway_id] = self._generations.get(gateway_id, 0) + 1
         self._pending = {key: v for key, v in self._pending.items() if key[0] != gateway_id}
         await self._database.run(lambda c: delete_arrivals_for_gateway(c, gateway_id))
