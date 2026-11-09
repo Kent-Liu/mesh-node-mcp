@@ -124,6 +124,19 @@ def test_node_list_tool_validates_arguments() -> None:
     assert [n["id"] for n in result.structured_content["nodes"]] == ["!0000a001"]
 
 
+def test_node_list_tool_defaults_to_compact_rows_without_the_gateway() -> None:
+    nodes = call("node_list", {"gateway": "gw"}).structured_content["nodes"]
+    assert [n["id"] for n in nodes] == ["!0000a001", "!0000a002", "!0000a003"]
+    assert "position" not in nodes[0] and "hw_model" not in nodes[0]
+
+    result = call("node_list", {"gateway": "gw", "include_self": True, "detail": "full"})
+    gateway = result.structured_content["nodes"][0]
+    assert gateway["is_gateway"] is True and gateway["position"]["latitude"] == 25.03
+
+    result = call("node_list", {"gateway": "gw", "last_packet_via_mqtt": True})
+    assert result.structured_content["nodes"] == []
+
+
 def test_telemetry_get_tool() -> None:
     result = call("telemetry_get", {"gateway": "gw", "node": "!0000a001"})
     assert result.structured_content["environment_metrics"]["temperature"] == 21.5

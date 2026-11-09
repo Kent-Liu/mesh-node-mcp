@@ -5,10 +5,22 @@ import pytest
 
 from mesh_node_mcp.errors import ToolFailure
 from mesh_node_mcp.gateway.events import MeshEvent
-from mesh_node_mcp.services.nodes import HeardTracker, NodeService, NodeSummary, resolve_node
+from mesh_node_mcp.services.nodes import (
+    HeardTracker,
+    NodeBrief,
+    NodeDetail,
+    NodeService,
+    resolve_node,
+)
 from tests.fakes import GATEWAY_NUM, NOW_EPOCH, DirectCaller, FakeInterface, build_nodes
 
 NOW = datetime.fromtimestamp(NOW_EPOCH, UTC)
+
+
+def full_rows(nodes: list[NodeDetail | NodeBrief]) -> list[NodeDetail]:
+    rows = [n for n in nodes if isinstance(n, NodeDetail)]
+    assert len(rows) == len(nodes)
+    return rows
 
 
 def service() -> NodeService:
@@ -23,7 +35,7 @@ def test_gateway_info() -> None:
     assert info.lora.modem_preset == "MEDIUM_FAST"
     assert info.lora.hop_limit == 5
     assert info.device_metrics is not None
-    assert info.device_metrics.battery_level == 101
+    assert info.device_metrics.external_power is True
     assert info.position is not None
     assert info.position.latitude == 25.03
     assert info.has_wifi is True
@@ -34,12 +46,12 @@ def test_gateway_info() -> None:
 
 def test_list_nodes_sorted_by_last_heard() -> None:
     async def scenario():
-        return await service().list_nodes("gw", now=NOW)
+        return await service().list_nodes("gw", now=NOW, include_self=True, detail="full")
 
     result = anyio.run(scenario)
     assert [n.id for n in result.nodes] == ["!a1b2c3d4", "!0000a001", "!0000a002", "!0000a003"]
     assert result.total_matching == result.returned == 4
-    gateway, relay, base, _ = result.nodes
+    gateway, relay, base, _ = full_rows(result.nodes)
     assert gateway.is_gateway and not relay.is_gateway
     assert relay.is_favorite and relay.hops_away == 0 and relay.snr == 6.25
     assert relay.role == "CLIENT"  # omitted in the NodeDB when it is the default
@@ -47,11 +59,13 @@ def test_list_nodes_sorted_by_last_heard() -> None:
     assert relay.last_heard == datetime.fromtimestamp(NOW_EPOCH - 300, UTC)
 
 
-def list_with(iface: FakeInterface) -> dict[str, NodeSummary]:
+def list_with(iface: FakeInterface) -> dict[str, NodeDetail]:
     async def scenario():
-        return await NodeService(DirectCaller({"gw": iface})).list_nodes("gw", now=NOW)
+        return await NodeService(DirectCaller({"gw": iface})).list_nodes(
+            "gw", now=NOW, include_self=True, detail="full"
+        )
 
-    return {n.id: n for n in anyio.run(scenario).nodes}
+    return {n.id: n for n in full_rows(anyio.run(scenario).nodes)}
 
 
 def test_via_mqtt_comes_from_the_nodedb_until_a_packet_is_received() -> None:
@@ -120,7 +134,11 @@ def test_nodes_heard_without_nodeinfo_are_listed() -> None:
     iface = FakeInterface()
     packet = {"from": 0xB001, "rxTime": NOW_EPOCH - 30, "rxSnr": 4.5, "hopStart": 3, "hopLimit": 2}
     hear_unnamed(iface, 0xB001, packet)
-    result = anyio.run(lambda: NodeService(DirectCaller({"gw": iface})).list_nodes("gw", now=NOW))
+    result = anyio.run(
+        lambda: NodeService(DirectCaller({"gw": iface})).list_nodes(
+            "gw", now=NOW, include_self=True
+        )
+    )
     assert result.total_matching == 5
     node = next(n for n in result.nodes if n.id == "!0000b001")
     assert node.hops_away == 1 and node.snr == 4.5
@@ -155,7 +173,7 @@ def test_unnamed_nodes_resolve_by_id() -> None:
 )
 def test_list_nodes_filters(kwargs: dict, expected_ids: list[str], total: int) -> None:
     async def scenario():
-        return await service().list_nodes("gw", now=NOW, **kwargs)
+        return await service().list_nodes("gw", now=NOW, include_self=True, **kwargs)
 
     result = anyio.run(scenario)
     assert [n.id for n in result.nodes] == expected_ids
@@ -208,7 +226,7 @@ def heard_event(topic: str, packet: dict, gateway: str = "gw") -> MeshEvent:
     return MeshEvent(gateway, f"meshtastic.receive.{topic}", {"packet": packet})
 
 
-def list_heard(iface: FakeInterface, tracker: HeardTracker) -> dict[str, NodeSummary]:
+def list_heard(iface: FakeInterface, tracker: HeardTracker) -> dict[str, NodeBrief]:
     async def scenario():
         return await NodeService(DirectCaller({"gw": iface}), tracker).list_nodes("gw", now=NOW)
 
@@ -295,3 +313,96 @@ def test_tracker_keeps_the_most_recently_heard_nodes() -> None:
     tracker.on_event(heard_event("position", {"from": 0xA002, "rxTime": NOW_EPOCH}))
     tracker.on_event(heard_event("position", {"from": 0xB001, "rxTime": NOW_EPOCH}))
     assert set(tracker.snapshot("gw")) == {0xA002, 0xB001}
+
+
+def listed(**kwargs):
+    async def scenario():
+        return await service().list_nodes("gw", now=NOW, **kwargs)
+
+    return anyio.run(scenario)
+
+
+def test_gateway_node_is_left_out_unless_asked_for() -> None:
+    assert [n.id for n in listed().nodes] == ["!0000a001", "!0000a002", "!0000a003"]
+    assert listed().total_matching == 3
+    assert "!a1b2c3d4" in [n.id for n in listed(include_self=True).nodes]
+
+
+def test_compact_rows_leave_out_position_and_hardware() -> None:
+    row = listed().nodes[0].model_dump()
+    assert {"position", "hw_model", "is_ignored", "num", "is_gateway"}.isdisjoint(row)
+    assert row["id"] == "!0000a001" and row["battery_percent"] == 87
+
+
+def test_full_rows_carry_everything() -> None:
+    row = listed(detail="full", include_self=True).nodes[0].model_dump()
+    assert row["position"]["latitude"] == 25.03
+    assert row["hw_model"] == "SEEED_XIAO_S3" and row["is_gateway"] is True
+    assert row["num"] == GATEWAY_NUM
+
+
+def test_external_power_is_not_a_percentage() -> None:
+    gateway = listed(include_self=True).nodes[0]
+    assert gateway.battery_percent is None and gateway.external_power is True
+    relay = next(n for n in listed().nodes if n.id == "!0000a001")
+    assert relay.battery_percent == 87 and relay.external_power is False
+    unknown = next(n for n in listed().nodes if n.id == "!0000a002")
+    assert unknown.battery_percent is None and unknown.external_power is False
+
+
+def test_gateway_info_reports_external_power_the_same_way() -> None:
+    metrics = anyio.run(service().gateway_info, "gw").device_metrics
+    assert metrics is not None
+    assert metrics.battery_percent is None and metrics.external_power is True
+
+
+def test_counts_describe_the_last_packet_path() -> None:
+    iface = FakeInterface()
+    iface.nodes["!0000a001"]["lastReceived"] = {"from": 0xA001, "viaMqtt": True}
+
+    async def scenario():
+        return await NodeService(DirectCaller({"gw": iface})).list_nodes("gw", now=NOW)
+
+    counts = anyio.run(scenario).counts
+    assert (counts.last_packet_radio, counts.last_packet_mqtt) == (2, 1)
+    assert counts.window_lora_only is None  # no arrival index in this service
+
+
+def test_filter_on_the_last_packet_path() -> None:
+    iface = FakeInterface()
+    iface.nodes["!0000a001"]["lastReceived"] = {"from": 0xA001, "viaMqtt": True}
+
+    async def scenario(flag: bool):
+        return await NodeService(DirectCaller({"gw": iface})).list_nodes(
+            "gw", now=NOW, last_packet_via_mqtt=flag
+        )
+
+    assert [n.id for n in anyio.run(scenario, True).nodes] == ["!0000a001"]
+    assert [n.id for n in anyio.run(scenario, False).nodes] == ["!0000a002", "!0000a003"]
+
+
+def test_counts_cover_all_matches_not_just_the_returned_rows() -> None:
+    result = listed(limit=1)
+    assert result.returned == 1 and result.total_matching == 3
+    assert result.counts.last_packet_radio == 3
+
+
+def test_telemetry_reports_when_each_group_was_received() -> None:
+    tracker = HeardTracker()
+    telemetry = {"environmentMetrics": {"temperature": 22.0}}
+    tracker.on_event(
+        heard_event(
+            "telemetry",
+            {"from": 0xA001, "rxTime": NOW_EPOCH - 5, "decoded": {"telemetry": telemetry}},
+        )
+    )
+    service = NodeService(DirectCaller({"gw": FakeInterface()}), tracker)
+    snapshot = anyio.run(service.telemetry, "gw", "!0000a001")
+    assert snapshot.updated_at == {
+        "environment_metrics": datetime.fromtimestamp(NOW_EPOCH - 5, UTC)
+    }
+
+
+def test_telemetry_without_tracked_packets_has_no_times() -> None:
+    snapshot = anyio.run(service().telemetry, "gw", "!0000a001")
+    assert snapshot.updated_at == {}

@@ -485,6 +485,52 @@ def insert_sample(conn: sqlite3.Connection, record: SampleRecord) -> bool:
     return cursor.rowcount == 1
 
 
+def upsert_arrivals(
+    conn: sqlite3.Connection, gateway_id: str, rows: list[tuple[int, int, int, int]]
+) -> None:
+    """Add (node_num, bucket, lora, mqtt) counts to the stored buckets."""
+    conn.execute("BEGIN")
+    try:
+        conn.executemany(
+            """
+            INSERT INTO arrival_buckets (gateway_id, node_num, bucket, lora, mqtt)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (gateway_id, node_num, bucket) DO UPDATE SET
+                lora = lora + excluded.lora, mqtt = mqtt + excluded.mqtt
+            """,
+            [(gateway_id, num, bucket, lora, mqtt) for num, bucket, lora, mqtt in rows],
+        )
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def arrival_counts(
+    conn: sqlite3.Connection, gateway_id: str, from_bucket: int
+) -> tuple[dict[int, tuple[int, int]], int | None]:
+    """Counts per node from this bucket on, and the oldest bucket stored for the gateway."""
+    rows = conn.execute(
+        """
+        SELECT node_num, SUM(lora) AS lora, SUM(mqtt) AS mqtt FROM arrival_buckets
+        WHERE gateway_id = ? AND bucket >= ? GROUP BY node_num
+        """,
+        (gateway_id, from_bucket),
+    ).fetchall()
+    oldest = conn.execute(
+        "SELECT MIN(bucket) FROM arrival_buckets WHERE gateway_id = ?", (gateway_id,)
+    ).fetchone()[0]
+    return {int(r["node_num"]): (int(r["lora"]), int(r["mqtt"])) for r in rows}, oldest
+
+
+def delete_arrivals_before(conn: sqlite3.Connection, cutoff: int) -> int:
+    return conn.execute("DELETE FROM arrival_buckets WHERE bucket < ?", (cutoff,)).rowcount
+
+
+def delete_arrivals_for_gateway(conn: sqlite3.Connection, gateway_id: str) -> None:
+    conn.execute("DELETE FROM arrival_buckets WHERE gateway_id = ?", (gateway_id,))
+
+
 def delete_samples_before(conn: sqlite3.Connection, cutoff: int) -> int:
     return conn.execute("DELETE FROM node_samples WHERE time < ?", (cutoff,)).rowcount
 

@@ -286,6 +286,7 @@ SQLite 資料庫位於 `/data/mesh-node-mcp.db`（WAL 模式）。服務共用�
 | `config_backups` | 節點設定快照（S-4），含私鑰、Wi-Fi 密碼、channel 與 MQTT 金鑰 |
 | `watch_list` | 各閘道節點的監看名單（W-1） |
 | `node_samples` | 監看節點的封包樣本（W-2），依保留天數定期清除 |
+| `arrival_buckets` | 每個閘道節點、每個節點、每 10 分鐘一格的收包次數，分無線電與 MQTT 兩種路徑；依 `storage.arrival_retention_days` 定期清除 |
 | `webhook_endpoints` | 各 token 的 webhook 端點（E-1），含簽章金鑰、選填的 Authorization 值與最近一次派送結果 |
 | `webhook_subscriptions` | webhook 訂閱（E-4） |
 | `webhook_failures` | webhook 派送失敗紀錄（E-9），依保留天數定期清除 |
@@ -443,6 +444,7 @@ storage:
   message_retention_days: 30
   watch_retention_days: 90
   webhook_failure_retention_days: 7
+  arrival_retention_days: 7
 
 logging:
   level: INFO
@@ -454,11 +456,12 @@ logging:
 - 工具名稱採 `領域_動作` 形式，例如 `gateway_list`、`node_get_info`、`message_send`。
 - 工具名稱、描述與參數說明使用英文，描述中註明風險等級與副作用。
 - 所有需要指定節點的工具都帶 `gateway` 參數；一般工具操作閘道節點本身，遠端節點以 `remote_*` 工具的 `node` 參數指定（見 5-9）。
-- 回傳採用 `structuredContent`，同時提供簡短文字摘要，供不支援結構化結果的 client 使用。
+- 回傳同時提供 `structuredContent` 與文字區塊。實測的 agent client 只讀文字區塊，因此文字區塊放完整結果，以不含縮排的 compact JSON 呈現，內容與 `structuredContent` 相同。agent 看不到 `outputSchema`，欄位語意（時間為 UTC、null 的意義、101 即外接電源）因此寫在工具描述裡。
 - 錯誤以明確的錯誤類型回傳，例如 `gateway_not_connected`、`read_only`、`rate_limited`、`confirmation_invalid`、`confirmation_expired`、`confirmation_mismatch`，並附帶建議的下一步。預期錯誤在 services 層以 `ToolFailure` 表示，工具層轉為 MCP 工具錯誤（`isError: true`），文字格式為 `代碼: 訊息 Hint: 建議`。
 - 查詢類工具只讀取 SDK 已保存在記憶體中的狀態（NodeDB、連線時取得的設定），不在 mesh 上發送封包。NodeDB 由 SDK 讀取執行緒持續更新，讀取時在 worker 執行緒上複製一份快照。
 - SDK 的 NodeDB 有兩份索引：`nodes`（以 user id 為鍵）只收連線時的 NodeDB 與 NodeInfo 封包帶來的節點；先以其他封包被聽到的節點只存在 `nodesByNum`，並帶有 SDK 自行產生的 user（`Meshtastic xxxx`、`hwModel` 為 `UNSET`）。快照以兩者聯集為準，並移除這類自行產生的名稱，因此這些節點也能列出、以 id 指定，名稱顯示為空。
-- SDK 只在收到文字與 NodeInfo 封包時更新節點的 `lastHeard`、`snr` 與 `lastReceived`，只送 position、telemetry 的節點看起來會像好幾個小時沒聲音。`HeardTracker` 註冊為 EventBridge listener，記錄每個閘道從每個節點收到的最後一個封包（不分類型）：時間、SNR、跳數與是否經由 MQTT。時間取封包的 `rxTime`，與 NodeDB 的 `lastHeard` 同樣是閘道節點的時鐘；封包沒有 `rxTime` 時改用服務時間。封包沒有 SNR 或可用的跳數時保留先前的值，規則與韌體 `NodeDB::updateFrom` 相同。節點摘要以時間較新的一方為準，因此重新連線後 NodeDB 帶來的較新資料仍會採用。只保存在記憶體，每個閘道最多 5000 個節點，移除閘道時一併清除；服務重新啟動後回到連線時 NodeDB 的資料。
+- SDK 只在收到文字與 NodeInfo 封包時更新節點的 `lastHeard`、`snr` 與 `lastReceived`，只送 position、telemetry 的節點看起來會像好幾個小時沒聲音。`HeardTracker` 註冊為 EventBridge listener，記錄每個閘道從每個節點收到的最後一個封包（不分類型）：時間、SNR、跳數與是否經由 MQTT。時間取封包的 `rxTime`，與 NodeDB 的 `lastHeard` 同樣是閘道節點的時鐘；封包沒有 `rxTime` 時改用服務時間。封包沒有 SNR 或可用的跳數時保留先前的值，規則與韌體 `NodeDB::updateFrom` 相同。節點摘要以時間較新的一方為準，因此重新連線後 NodeDB 帶來的較新資料仍會採用。只保存在記憶體，每個閘道最多 5000 個節點，移除閘道時一併清除；服務重新啟動後回到連線時 NodeDB 的資料。`HeardTracker` 同時記錄每個節點各 telemetry 群組最近一次收到的時間，`telemetry_get` 以 `updated_at` 回報；沒有紀錄的群組代表值來自服務連線之前，年齡不明。
+- NodeDB 的 `via_mqtt` 只代表最後一包，節點偶爾經 MQTT 轉送一包就會翻轉。`ArrivalIndex` 註冊為 EventBridge listener，把收到的每個封包依閘道節點、節點、10 分鐘桶與路徑（無線電或 MQTT）計數，先在記憶體累計，每分鐘以單一交易寫入 `arrival_buckets`，寫入量與封包速率無關，當機最多損失最近一分鐘。`node_list` 以時窗（`heard_within_minutes`，預設為整個保留期）內的次數把節點分為只走無線電、只走 MQTT、兩者皆有與無紀錄；時窗取整到桶邊界，索引資料未涵蓋整個時窗時 `path_window.complete` 為 false，數字只是下限。移除閘道時一併清除。
 - channel 資訊只回傳金鑰類型（`none`、`default_key`、`default_key_variant`、`aes128`、`aes256`），不回傳金鑰與 channel URL；變更預覽中金鑰不同但類型相同時標示為「different key」。
 - `channel_url_export` 回傳的 URL 含有金鑰（S-8 預設不回傳），只有設定 `safety.expose_channel_keys: true` 時才註冊。
 - 變更類工具回傳相同格式：`status`（`applied`、`no_change`、`confirmation_required`）、`risk`、`summary`、`changes`（目前值與新值）、`warnings`（例如節點可能重新開機）與 `detail`。

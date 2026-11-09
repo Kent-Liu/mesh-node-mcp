@@ -137,6 +137,7 @@ DEFAULT_MESSAGE_RETENTION_DAYS = 30
 # trends over weeks (W-3).
 DEFAULT_WATCH_RETENTION_DAYS = 90
 DEFAULT_WEBHOOK_FAILURE_RETENTION_DAYS = 7
+DEFAULT_ARRIVAL_RETENTION_DAYS = 7
 
 
 class StorageConfig(_Model):
@@ -146,6 +147,7 @@ class StorageConfig(_Model):
     webhook_failure_retention_days: int = Field(
         default=DEFAULT_WEBHOOK_FAILURE_RETENTION_DAYS, ge=1
     )
+    arrival_retention_days: int = Field(default=DEFAULT_ARRIVAL_RETENTION_DAYS, ge=1)
 
 
 class LoggingConfig(_Model):

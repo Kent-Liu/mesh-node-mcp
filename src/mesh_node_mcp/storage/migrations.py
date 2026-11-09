@@ -239,4 +239,20 @@ CREATE TABLE remote_favorite_snapshots (
 );
 """
 
-MIGRATIONS: tuple[str, ...] = (_V1, _V2, _V3, _V4, _V5, _V6, _V7, _V8)
+_V9 = """
+-- Packets received from every node, counted per gateway, node and ten-minute
+-- bucket by the path they took. Only counts are kept, so the table stays small
+-- however busy the mesh is.
+CREATE TABLE arrival_buckets (
+    gateway_id  TEXT    NOT NULL,
+    node_num    INTEGER NOT NULL,
+    bucket      INTEGER NOT NULL,
+    lora        INTEGER NOT NULL DEFAULT 0,
+    mqtt        INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (gateway_id, node_num, bucket)
+) WITHOUT ROWID;
+
+CREATE INDEX arrival_buckets_by_bucket ON arrival_buckets (bucket);
+"""
+
+MIGRATIONS: tuple[str, ...] = (_V1, _V2, _V3, _V4, _V5, _V6, _V7, _V8, _V9)

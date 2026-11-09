@@ -253,7 +253,8 @@ LoRa 無法邊發邊收，緊接著送出的下一則，容易在鄰居轉發前
 
 `mesh-node-mcp-data` volume 存放 SQLite 資料庫：收到與送出的訊息（保留
 `storage.message_retention_days` 天）、監看節點的樣本（保留
-`storage.watch_retention_days` 天）、稽核紀錄、以 `gateway_add` 新增的閘道節點、
+`storage.watch_retention_days` 天）、各節點依路徑統計的收包次數（`storage.arrival_retention_days`
+天，預設 7）、稽核紀錄、以 `gateway_add` 新增的閘道節點、
 webhook 端點與其簽章金鑰，以及以 `config_backup` 建立的節點備份。節點備份含有節點的秘密（私鑰、Wi-Fi 密碼、
 channel 與 MQTT 金鑰），這個 volume 及其任何複本都要當成機密資料保管，不再需要的
 備份請以 `config_backup_delete` 刪除。請在服務停止時備份 volume：

@@ -302,7 +302,8 @@ Replies reach the agent in one of two ways:
 
 The `mesh-node-mcp-data` volume holds the SQLite database: received and sent
 messages (kept for `storage.message_retention_days`), samples of watched nodes
-(kept for `storage.watch_retention_days`), the audit log, gateways added with
+(kept for `storage.watch_retention_days`), per-node packet counts by path
+(`storage.arrival_retention_days`, 7 by default), the audit log, gateways added with
 `gateway_add`, webhook endpoints with their signing secrets, and node backups
 taken with `config_backup`. Node backups contain the nodes' secrets (private key, Wi-Fi password, channel and
 MQTT keys), so treat the volume and any copy of it as sensitive, and remove

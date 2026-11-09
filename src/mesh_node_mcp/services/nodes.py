@@ -13,7 +13,7 @@ from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -22,18 +22,35 @@ from mesh_node_mcp.gateway.connection import MeshInterfaceLike, read_identity
 from mesh_node_mcp.gateway.events import MeshEvent
 from mesh_node_mcp.gateway.models import NodeIdentity
 from mesh_node_mcp.services.access import GatewayCaller, call_gateway
+from mesh_node_mcp.services.arrivals import ArrivalIndex
 from mesh_node_mcp.services.protobuf import enum_name
 
 _SNAPSHOT_ATTEMPTS = 3
+# Without heard_within_minutes the path counts cover the whole arrival index.
+ARRIVAL_WINDOW_DEFAULT_MINUTES = 7 * 24 * 60
 # Far above any firmware NodeDB; only bounds memory if a bridge floods made-up senders.
 _MAX_HEARD_NODES = 5000
 _HEX_ID = re.compile(r"^!?([0-9a-fA-F]{8})$")
 
 
+# Firmware reports 101 as the battery level of a node on external power.
+EXTERNAL_POWER_LEVEL = 101
+
+
+def battery_fields(level: int | None) -> tuple[int | None, bool]:
+    """Battery percent and whether the node reported external power."""
+    if level is None:
+        return None, False
+    if level == EXTERNAL_POWER_LEVEL:
+        return None, True
+    return (level, False) if 0 <= level <= 100 else (None, False)
+
+
 class DeviceMetrics(BaseModel):
-    battery_level: int | None = Field(
-        default=None, description="Battery percent; 101 means running on external power"
+    battery_percent: int | None = Field(
+        default=None, description="Battery percent; null when unknown or on external power"
     )
+    external_power: bool = False
     voltage: float | None = None
     channel_utilization: float | None = Field(
         default=None, description="Percent of airtime in use on the channel, as heard by the node"
@@ -76,50 +93,77 @@ class GatewayNodeInfo(BaseModel):
     nodedb_size: int = Field(description="Number of nodes in the gateway's NodeDB")
 
 
-class NodeSummary(BaseModel):
-    num: int
+class NodeBrief(BaseModel):
     id: str
     long_name: str | None = None
     short_name: str | None = None
-    hw_model: str | None = None
     role: str | None = None
-    is_gateway: bool = Field(description="True for the gateway node itself")
     is_favorite: bool
-    is_ignored: bool = Field(description="The gateway drops packets from this node")
     last_heard: datetime | None = None
-    snr: float | None = Field(default=None, description="dB of the last packet heard directly")
-    hops_away: int | None = Field(default=None, description="0 means heard directly")
-    via_mqtt: bool = Field(
-        default=False,
-        description=(
-            "The last packet heard from this node came through an MQTT bridge, so snr "
-            "and hops_away do not describe a radio path"
-        ),
+    snr: float | None = None
+    hops_away: int | None = None
+    via_mqtt: bool = False
+    battery_percent: int | None = None
+    external_power: bool = False
+    window_lora: int | None = Field(
+        default=None, description="Packets received over radio in the path window"
     )
-    battery_level: int | None = Field(default=None, description="101 means external power")
+    window_mqtt: int | None = Field(
+        default=None, description="Packets received through MQTT in the path window"
+    )
+
+
+class NodeDetail(NodeBrief):
+    num: int
+    hw_model: str | None = None
+    is_gateway: bool = Field(description="True for the gateway node itself")
+    is_ignored: bool = Field(description="The gateway drops packets from this node")
     position: Position | None = None
+
+
+class NodeCounts(BaseModel):
+    last_packet_radio: int = Field(description="Matching nodes whose last packet came over radio")
+    last_packet_mqtt: int = Field(description="Matching nodes whose last packet came through MQTT")
+    window_lora_only: int | None = None
+    window_mqtt_only: int | None = None
+    window_mixed: int | None = Field(
+        default=None, description="Heard over both radio and MQTT within the path window"
+    )
+    window_unknown: int | None = Field(
+        default=None, description="No packet counted in the path window (known from the NodeDB)"
+    )
+
+
+class PathWindow(BaseModel):
+    minutes: int
+    complete: bool = Field(
+        description="False when the index holds no data from before the start of the window"
+    )
 
 
 class NodeListResult(BaseModel):
     gateway: str
     total_matching: int
     returned: int
-    nodes: list[NodeSummary]
+    counts: NodeCounts
+    path_window: PathWindow | None = None
+    nodes: list[NodeDetail | NodeBrief]
 
 
 class TelemetrySnapshot(BaseModel):
     gateway: str
-    node: NodeSummary
+    node: NodeDetail
     device_metrics: dict[str, Any] | None = None
     environment_metrics: dict[str, Any] | None = None
     air_quality_metrics: dict[str, Any] | None = None
     power_metrics: dict[str, Any] | None = None
     local_stats: dict[str, Any] | None = None
-    note: str = Field(
-        default=(
-            "Latest values the gateway has received; each metric group keeps the most "
-            "recent report and no per-metric timestamp is available."
-        )
+    updated_at: dict[str, datetime] = Field(
+        default_factory=dict,
+        description=(
+            "When this service received the newest report of each metric group, by group "
+            "name. A group missing here holds a value from before the service connected."
+        ),
     )
 
 
@@ -129,6 +173,17 @@ class HeardPacket:
     snr: float | None
     hops: int | None
     via_mqtt: bool
+    # Metric group name -> time of the newest telemetry packet carrying it.
+    metrics: dict[str, int]
+
+
+_METRIC_GROUPS = {
+    "deviceMetrics": "device_metrics",
+    "environmentMetrics": "environment_metrics",
+    "airQualityMetrics": "air_quality_metrics",
+    "powerMetrics": "power_metrics",
+    "localStats": "local_stats",
+}
 
 
 class HeardTracker:
@@ -165,11 +220,18 @@ class HeardTracker:
         if previous is not None:
             snr = previous.snr if snr is None else snr
             hops = previous.hops if hops is None else hops
+        received_at = int(packet.get("rxTime") or self._clock())
+        metrics = dict(previous.metrics) if previous is not None else {}
+        telemetry = (packet.get("decoded") or {}).get("telemetry") or {}
+        for key, group in _METRIC_GROUPS.items():
+            if key in telemetry:
+                metrics[group] = received_at
         nodes[num] = HeardPacket(
-            time=int(packet.get("rxTime") or self._clock()),
+            time=received_at,
             snr=snr,
             hops=hops,
             via_mqtt=bool(packet.get("viaMqtt", False)),
+            metrics=metrics,
         )
         if len(nodes) > self._max_nodes:
             nodes.popitem(last=False)
@@ -182,9 +244,15 @@ class HeardTracker:
 
 
 class NodeService:
-    def __init__(self, caller: GatewayCaller, heard: HeardTracker | None = None) -> None:
+    def __init__(
+        self,
+        caller: GatewayCaller,
+        heard: HeardTracker | None = None,
+        arrivals: ArrivalIndex | None = None,
+    ) -> None:
         self._caller = caller
         self._heard = heard or HeardTracker()
+        self._arrivals = arrivals
 
     async def gateway_info(self, gateway: str) -> GatewayNodeInfo:
         return await call_gateway(self._caller, gateway, lambda i: read_gateway_info(gateway, i))
@@ -196,17 +264,24 @@ class NodeService:
         favorites_only: bool = False,
         heard_within_minutes: int | None = None,
         name_contains: str | None = None,
+        last_packet_via_mqtt: bool | None = None,
+        include_self: bool = False,
+        detail: Literal["compact", "full"] = "compact",
         limit: int = 50,
         now: datetime | None = None,
     ) -> NodeListResult:
         nodes, own_num = await call_gateway(self._caller, gateway, snapshot_nodes)
         heard = self._heard.snapshot(gateway)
         summaries = [
-            node_summary(raw, own_num, heard.get(int(raw.get("num", 0)))) for raw in nodes.values()
+            node_detail(raw, own_num, heard.get(int(raw.get("num", 0)))) for raw in nodes.values()
         ]
 
+        if not include_self:
+            summaries = [s for s in summaries if not s.is_gateway]
         if favorites_only:
             summaries = [s for s in summaries if s.is_favorite]
+        if last_packet_via_mqtt is not None:
+            summaries = [s for s in summaries if s.via_mqtt is last_packet_via_mqtt]
         if heard_within_minutes is not None:
             cutoff = (now or datetime.now(UTC)) - timedelta(minutes=heard_within_minutes)
             summaries = [
@@ -220,14 +295,42 @@ class NodeService:
                 if any(needle in (v or "").casefold() for v in (s.long_name, s.short_name, s.id))
             ]
 
+        counts = NodeCounts(
+            last_packet_radio=sum(1 for s in summaries if not s.via_mqtt),
+            last_packet_mqtt=sum(1 for s in summaries if s.via_mqtt),
+        )
+        path_window = None
+        if self._arrivals is not None:
+            minutes = heard_within_minutes or ARRIVAL_WINDOW_DEFAULT_MINUTES
+            window = await self._arrivals.window(gateway, minutes)
+            path_window = PathWindow(minutes=minutes, complete=window.complete)
+            counts.window_lora_only = counts.window_mqtt_only = 0
+            counts.window_mixed = counts.window_unknown = 0
+            for s in summaries:
+                s.window_lora, s.window_mqtt = window.counts.get(s.num, (0, 0))
+                if s.window_lora and s.window_mqtt:
+                    counts.window_mixed += 1
+                elif s.window_lora:
+                    counts.window_lora_only += 1
+                elif s.window_mqtt:
+                    counts.window_mqtt_only += 1
+                else:
+                    counts.window_unknown += 1
+
         epoch = datetime.fromtimestamp(0, UTC)
         summaries.sort(key=lambda s: s.last_heard or epoch, reverse=True)
         selected = summaries[:limit]
+        rows: list[NodeDetail | NodeBrief] = [
+            s if detail == "full" else NodeBrief.model_validate(s.model_dump(include=_BRIEF_FIELDS))
+            for s in selected
+        ]
         return NodeListResult(
             gateway=gateway,
             total_matching=len(summaries),
             returned=len(selected),
-            nodes=selected,
+            counts=counts,
+            path_window=path_window,
+            nodes=rows,
         )
 
     async def telemetry(self, gateway: str, node: str) -> TelemetrySnapshot:
@@ -236,12 +339,16 @@ class NodeService:
         heard = self._heard.snapshot(gateway).get(int(raw["num"]))
         return TelemetrySnapshot(
             gateway=gateway,
-            node=node_summary(raw, own_num, heard),
+            node=node_detail(raw, own_num, heard),
             device_metrics=snake_keys(raw.get("deviceMetrics")),
             environment_metrics=snake_keys(raw.get("environmentMetrics")),
             air_quality_metrics=snake_keys(raw.get("airQualityMetrics")),
             power_metrics=snake_keys(raw.get("powerMetrics")),
             local_stats=snake_keys(raw.get("localStats")),
+            updated_at={
+                group: datetime.fromtimestamp(received, UTC)
+                for group, received in (heard.metrics if heard is not None else {}).items()
+            },
         )
 
 
@@ -356,9 +463,7 @@ def resolve_node(nodes: dict[str, dict[str, Any]], ref: str) -> dict[str, Any]:
     )
 
 
-def node_summary(
-    raw: dict[str, Any], own_num: int, heard: HeardPacket | None = None
-) -> NodeSummary:
+def node_detail(raw: dict[str, Any], own_num: int, heard: HeardPacket | None = None) -> NodeDetail:
     num = int(raw.get("num", 0))
     user = raw.get("user") or {}
     metrics = raw.get("deviceMetrics") or {}
@@ -371,7 +476,8 @@ def node_summary(
         snr = heard.snr if heard.snr is not None else snr
         hops_away = heard.hops if heard.hops is not None else hops_away
         via_mqtt = heard.via_mqtt
-    return NodeSummary(
+    battery_percent, external_power = battery_fields(metrics.get("batteryLevel"))
+    return NodeDetail(
         num=num,
         id=user.get("id") or f"!{num:08x}",
         long_name=user.get("longName"),
@@ -386,9 +492,13 @@ def node_summary(
         snr=snr,
         hops_away=hops_away,
         via_mqtt=via_mqtt,
-        battery_level=metrics.get("batteryLevel"),
+        battery_percent=battery_percent,
+        external_power=external_power,
         position=_position(raw.get("position")),
     )
+
+
+_BRIEF_FIELDS = set(NodeBrief.model_fields)
 
 
 # The SDK takes hopsAway and viaMqtt from the NodeDB sent at connect time and never
@@ -421,8 +531,10 @@ def _via_mqtt(raw: dict[str, Any]) -> bool:
 def _device_metrics(raw: dict[str, Any] | None) -> DeviceMetrics | None:
     if not raw:
         return None
+    battery_percent, external_power = battery_fields(raw.get("batteryLevel"))
     return DeviceMetrics(
-        battery_level=raw.get("batteryLevel"),
+        battery_percent=battery_percent,
+        external_power=external_power,
         voltage=raw.get("voltage"),
         channel_utilization=raw.get("channelUtilization"),
         air_util_tx=raw.get("airUtilTx"),

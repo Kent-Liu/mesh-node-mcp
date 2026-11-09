@@ -105,7 +105,7 @@ risk of that call.
 | `gateway_stop` | write | Close a gateway's connection and keep it closed, freeing the node |
 | `gateway_start` | write | Connect to a stopped gateway again |
 | `node_get_info` | read | Owner, hardware, firmware, role, battery, channel utilization |
-| `node_list` | read | Nodes in the NodeDB with SNR, hops, MQTT-bridged flag, last heard, position |
+| `node_list` | read | Nodes in the NodeDB with SNR, hops, last heard, battery and power source; compact rows by default, counts of nodes heard over radio, MQTT or both in a time window |
 | `telemetry_get` | read | Latest telemetry the gateway has received |
 | `telemetry_request` | write | Ask a node for fresh telemetry |
 | `traceroute` | write | Trace the route to a node |

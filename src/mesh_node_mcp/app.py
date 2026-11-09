@@ -17,6 +17,7 @@ from mesh_node_mcp.mcp.server import create_mcp_server
 from mesh_node_mcp.safety.confirmation import ConfirmationStore
 from mesh_node_mcp.safety.rate_limit import MeshRateLimiter
 from mesh_node_mcp.services.admin import AdminSender
+from mesh_node_mcp.services.arrivals import ArrivalIndex
 from mesh_node_mcp.services.audit import AuditLog
 from mesh_node_mcp.services.backups import BackupService
 from mesh_node_mcp.services.channel_admin import ChannelAdminService
@@ -42,6 +43,7 @@ from mesh_node_mcp.services.webhook_transport import WebhookSender
 from mesh_node_mcp.services.webhooks import WebhookService
 from mesh_node_mcp.storage.database import Database
 from mesh_node_mcp.storage.repositories import (
+    delete_arrivals_before,
     delete_messages_before,
     delete_samples_before,
     delete_webhook_failures_before,
@@ -73,9 +75,11 @@ async def serve(config: AppConfig) -> None:
     recorder = MessageRecorder(database, feed)
     responses = ResponseTracker()
     heard = HeardTracker()
+    arrivals = ArrivalIndex(database)
     manager.add_listener(recorder.on_event)
     manager.add_listener(responses.on_event)
     manager.add_listener(heard.on_event)
+    manager.add_listener(arrivals.on_event)
     # One limiter for every transmitting tool, so their airtime shares one budget per gateway.
     limiter = MeshRateLimiter(config.safety.mesh_rate_limit)
     audit = AuditLog(database)
@@ -127,9 +131,9 @@ async def serve(config: AppConfig) -> None:
     services = Services(
         gateways=GatewayService(manager),
         gateway_admin=GatewayAdminService(
-            manager, database, runner, [watch, webhooks, chat, heard]
+            manager, database, runner, [watch, webhooks, chat, heard, arrivals]
         ),
-        nodes=NodeService(manager, heard),
+        nodes=NodeService(manager, heard, arrivals),
         channels=ChannelService(manager),
         channel_admin=ChannelAdminService(manager, runner, admin, audit),
         node_config=NodeConfigService(manager),
@@ -173,6 +177,7 @@ async def serve(config: AppConfig) -> None:
             tg.start_soon(recorder.run)
             tg.start_soon(messages.run)
             tg.start_soon(samples.run)
+            tg.start_soon(arrivals.run)
             tg.start_soon(webhooks.run)
             tg.start_soon(chat.run)
             tg.start_soon(remote.run)
@@ -190,6 +195,7 @@ async def retention_loop(database: Database, storage: StorageConfig) -> None:
         for what, days, prune in (
             ("messages", storage.message_retention_days, delete_messages_before),
             ("samples", storage.watch_retention_days, delete_samples_before),
+            ("arrival buckets", storage.arrival_retention_days, delete_arrivals_before),
             (
                 "webhook failures",
                 storage.webhook_failure_retention_days,
