@@ -51,8 +51,8 @@ state: running, done, cancelled (by probe_cancel or because the gateway was
 removed) or interrupted (the service restarted). counts tallies the outcome of
 every node: received (answered), failed (the mesh reported an error, see
 error_reason), no_response (nothing arrived before the timeout), not_sent (the
-request never left the gateway; error_reason gives the cause, such as
-cancelled, gateway_unavailable or node_not_found) and pending (not probed yet).
+request never left the gateway; error_reason is cancelled or an error code
+such as gateway_not_connected or node_not_found) and pending (not probed yet).
 Results follow the job's node order. For traceroutes, hops_towards and
 hops_back count the links each way (back is null when the firmware did not
 report the return path) and weakest_snr_db is the lowest link SNR on the route.
