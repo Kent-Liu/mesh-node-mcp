@@ -180,6 +180,12 @@ The code is bound to the token, the tool, the gateway, the arguments and the
 previewed diff, and works once. Every write, including refused and failed
 ones, is recorded in the audit log with the token name as the operator.
 
+## Errors
+
+A failed call returns `isError: true` with a stable error code, a message and
+usually a hint, for example `gateway_not_connected: ... Hint: ...`.
+[docs/errors.md](docs/errors.md) lists every code and what to do about it.
+
 ## Configuration
 
 [config/config.example.yaml](config/config.example.yaml) lists every option

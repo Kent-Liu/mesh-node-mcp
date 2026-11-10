@@ -164,6 +164,12 @@ TLS 的反向代理連線，不要把 8080 port 直接開放到網際網路。
 確認碼綁定 token、工具、閘道節點、參數與預覽的差異，且只能使用一次。所有寫入
 操作（包含被拒絕與失敗的）都會寫入稽核紀錄，操作者為 token 名稱。
 
+## 錯誤
+
+失敗的呼叫回傳 `isError: true`，附上固定的錯誤碼、訊息，通常還有 hint，例如
+`gateway_not_connected: ... Hint: ...`。所有錯誤碼與處理方式見
+[docs/errors.zh-TW.md](docs/errors.zh-TW.md)。
+
 ## 設定
 
 [config/config.example.yaml](config/config.example.yaml) 列出所有選項與預設值。
