@@ -52,6 +52,7 @@ from mesh_node_mcp.storage.repositories import (
     insert_sample,
     insert_watch_entry,
     list_watch_entries,
+    probe_stats,
     query_samples,
     update_watch_name,
     watch_stats,
@@ -274,6 +275,16 @@ class WatchEntryItem(BaseModel):
     window_samples: int = Field(description="Samples stored within the window")
     window_lora: int = Field(description="Of those, received over radio")
     window_mqtt: int = Field(description="Of those, received through MQTT")
+    traceroute_attempts: int = Field(
+        description="Traceroutes sent to the node within the window, by any tool or job"
+    )
+    traceroute_received: int = Field(description="Of those, answered by the node")
+    last_traceroute_at: datetime | None = Field(
+        default=None, description="When the newest traceroute was sent, of any age"
+    )
+    last_traceroute_outcome: str | None = Field(
+        default=None, description="received, failed or no_response"
+    )
 
 
 class WatchListResult(BaseModel):
@@ -492,6 +503,9 @@ class WatchService:
         stats = await self._database.run(
             lambda conn: watch_stats(conn, entry.gateway_id, entry.node_num, since)
         )
+        traceroutes = await self._database.run(
+            lambda conn: probe_stats(conn, entry.gateway_id, entry.node_num, "traceroute", since)
+        )
         raw = None if nodedb is None else nodedb[0].get(entry.node_num)
         current = None
         if raw is not None and nodedb is not None:
@@ -544,6 +558,10 @@ class WatchService:
             window_samples=stats.window_samples,
             window_lora=stats.window_lora,
             window_mqtt=stats.window_mqtt,
+            traceroute_attempts=traceroutes.attempts,
+            traceroute_received=traceroutes.received,
+            last_traceroute_at=_moment(traceroutes.last_at),
+            last_traceroute_outcome=traceroutes.last_outcome,
         )
 
     async def _nodedbs(

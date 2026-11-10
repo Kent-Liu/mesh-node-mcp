@@ -621,6 +621,201 @@ def delete_arrivals_for_gateway(conn: sqlite3.Connection, gateway_id: str) -> No
     conn.execute("DELETE FROM arrival_buckets WHERE gateway_id = ?", (gateway_id,))
 
 
+@dataclass(frozen=True, slots=True)
+class ProbeRecord:
+    gateway_id: str
+    node_num: int
+    node_id: str
+    operation: str
+    sent_at: int
+    finished_at: int
+    outcome: str
+    telemetry_type: str | None = None
+    job_id: str | None = None
+    principal: str | None = None
+    error_reason: str | None = None
+    waited_seconds: float | None = None
+    elapsed_seconds: float | None = None
+    hops_towards: int | None = None
+    hops_back: int | None = None
+    weakest_snr: float | None = None
+    result: dict[str, Any] | None = None
+
+
+_PROBE_COLUMNS = (
+    "gateway_id, node_num, node_id, operation, telemetry_type, job_id, principal, sent_at,"
+    " finished_at, outcome, error_reason, waited_seconds, elapsed_seconds, hops_towards,"
+    " hops_back, weakest_snr, result"
+)
+
+
+def insert_probe(conn: sqlite3.Connection, record: ProbeRecord) -> None:
+    conn.execute(
+        f"INSERT INTO probes ({_PROBE_COLUMNS}) VALUES ({', '.join('?' * 17)})",
+        (
+            record.gateway_id,
+            record.node_num,
+            record.node_id,
+            record.operation,
+            record.telemetry_type,
+            record.job_id,
+            record.principal,
+            record.sent_at,
+            record.finished_at,
+            record.outcome,
+            record.error_reason,
+            record.waited_seconds,
+            record.elapsed_seconds,
+            record.hops_towards,
+            record.hops_back,
+            record.weakest_snr,
+            None if record.result is None else json.dumps(record.result),
+        ),
+    )
+
+
+def job_probes(conn: sqlite3.Connection, job_id: str) -> list[ProbeRecord]:
+    rows = conn.execute(
+        f"SELECT {_PROBE_COLUMNS} FROM probes WHERE job_id = ? ORDER BY id", (job_id,)
+    ).fetchall()
+    return [
+        ProbeRecord(**{**dict(row), "result": json.loads(row["result"]) if row["result"] else None})
+        for row in rows
+    ]
+
+
+@dataclass(frozen=True, slots=True)
+class ProbeStats:
+    attempts: int
+    received: int
+    last_at: int | None
+    last_outcome: str | None
+
+
+# Outcomes of requests that reached the mesh; not_sent rows never did.
+_ATTEMPTED = "outcome IN ('received', 'failed', 'no_response')"
+
+
+def probe_stats(
+    conn: sqlite3.Connection, gateway_id: str, node_num: int, operation: str, since: int
+) -> ProbeStats:
+    """Attempts and answers since a time, and the newest attempt of any age."""
+    where = f"gateway_id = ? AND node_num = ? AND operation = ? AND {_ATTEMPTED}"
+    window = conn.execute(
+        f"""
+        SELECT COUNT(*) AS n, COALESCE(SUM(outcome = 'received'), 0) AS ok
+        FROM probes WHERE {where} AND sent_at >= ?
+        """,
+        (gateway_id, node_num, operation, since),
+    ).fetchone()
+    last = conn.execute(
+        f"SELECT sent_at, outcome FROM probes WHERE {where} ORDER BY sent_at DESC, id DESC LIMIT 1",
+        (gateway_id, node_num, operation),
+    ).fetchone()
+    return ProbeStats(
+        attempts=int(window["n"]),
+        received=int(window["ok"]),
+        last_at=None if last is None else int(last["sent_at"]),
+        last_outcome=None if last is None else str(last["outcome"]),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ProbeJobRecord:
+    id: str
+    gateway_id: str
+    operation: str
+    timeout_seconds: int
+    nodes: list[dict[str, Any]]
+    state: str
+    created_at: int
+    telemetry_type: str | None = None
+    detail: str | None = None
+    principal: str | None = None
+    finished_at: int | None = None
+
+
+def insert_probe_job(conn: sqlite3.Connection, job: ProbeJobRecord) -> None:
+    conn.execute(
+        """
+        INSERT INTO probe_jobs (
+            id, gateway_id, operation, telemetry_type, timeout_seconds, nodes, state,
+            detail, principal, created_at, finished_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            job.id,
+            job.gateway_id,
+            job.operation,
+            job.telemetry_type,
+            job.timeout_seconds,
+            json.dumps(job.nodes),
+            job.state,
+            job.detail,
+            job.principal,
+            job.created_at,
+            job.finished_at,
+        ),
+    )
+
+
+def finish_probe_job(
+    conn: sqlite3.Connection, job_id: str, state: str, finished_at: int, detail: str | None
+) -> None:
+    conn.execute(
+        "UPDATE probe_jobs SET state = ?, finished_at = ?, detail = ? WHERE id = ?",
+        (state, finished_at, detail, job_id),
+    )
+
+
+def interrupt_running_probe_jobs(conn: sqlite3.Connection, finished_at: int) -> int:
+    return conn.execute(
+        "UPDATE probe_jobs SET state = 'interrupted', finished_at = ?,"
+        " detail = 'the service stopped while the job was running' WHERE state = 'running'",
+        (finished_at,),
+    ).rowcount
+
+
+def get_probe_job(conn: sqlite3.Connection, job_id: str) -> ProbeJobRecord | None:
+    row = conn.execute("SELECT * FROM probe_jobs WHERE id = ?", (job_id,)).fetchone()
+    return None if row is None else _probe_job_from_row(row)
+
+
+def list_probe_jobs(
+    conn: sqlite3.Connection, *, gateway_id: str | None = None, limit: int = 10
+) -> list[ProbeJobRecord]:
+    sql = "SELECT * FROM probe_jobs"
+    params: list[Any] = []
+    if gateway_id is not None:
+        sql += " WHERE gateway_id = ?"
+        params.append(gateway_id)
+    sql += " ORDER BY created_at DESC, rowid DESC LIMIT ?"
+    params.append(limit)
+    return [_probe_job_from_row(row) for row in conn.execute(sql, params).fetchall()]
+
+
+def _probe_job_from_row(row: sqlite3.Row) -> ProbeJobRecord:
+    return ProbeJobRecord(
+        id=row["id"],
+        gateway_id=row["gateway_id"],
+        operation=row["operation"],
+        telemetry_type=row["telemetry_type"],
+        timeout_seconds=int(row["timeout_seconds"]),
+        nodes=json.loads(row["nodes"]),
+        state=row["state"],
+        detail=row["detail"],
+        principal=row["principal"],
+        created_at=int(row["created_at"]),
+        finished_at=row["finished_at"],
+    )
+
+
+def delete_probes_before(conn: sqlite3.Connection, cutoff: int) -> int:
+    """Old attempts, and finished jobs created before the cutoff."""
+    conn.execute("DELETE FROM probe_jobs WHERE created_at < ? AND state != 'running'", (cutoff,))
+    return conn.execute("DELETE FROM probes WHERE sent_at < ?", (cutoff,)).rowcount
+
+
 def delete_samples_before(conn: sqlite3.Connection, cutoff: int) -> int:
     return conn.execute("DELETE FROM node_samples WHERE time < ?", (cutoff,)).rowcount
 

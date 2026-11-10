@@ -261,4 +261,54 @@ _V10 = """
 ALTER TABLE watch_list ADD COLUMN long_name TEXT;
 """
 
-MIGRATIONS: tuple[str, ...] = (_V1, _V2, _V3, _V4, _V5, _V6, _V7, _V8, _V9, _V10)
+_V11 = """
+-- Background batches of traceroutes or telemetry requests (C-7). `nodes` holds
+-- the targets as JSON in the order they are probed. A job still marked running
+-- when the service starts was cut off by a restart.
+CREATE TABLE probe_jobs (
+    id              TEXT    PRIMARY KEY,
+    gateway_id      TEXT    NOT NULL,
+    operation       TEXT    NOT NULL,
+    telemetry_type  TEXT,
+    timeout_seconds INTEGER NOT NULL,
+    nodes           TEXT    NOT NULL,
+    state           TEXT    NOT NULL,
+    detail          TEXT,
+    principal       TEXT,
+    created_at      INTEGER NOT NULL,
+    finished_at     INTEGER
+);
+
+CREATE INDEX probe_jobs_by_gateway ON probe_jobs (gateway_id, created_at);
+
+-- One row per traceroute or telemetry request, from the single-shot tools and
+-- from jobs alike, including the ones nobody answered: the audit log only says
+-- that something was sent, while success rates need every attempt. Rows with
+-- outcome not_sent belong to a job and never reached the mesh.
+CREATE TABLE probes (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    gateway_id      TEXT    NOT NULL,
+    node_num        INTEGER NOT NULL,
+    node_id         TEXT    NOT NULL,
+    operation       TEXT    NOT NULL,
+    telemetry_type  TEXT,
+    job_id          TEXT,
+    principal       TEXT,
+    sent_at         INTEGER NOT NULL,
+    finished_at     INTEGER NOT NULL,
+    outcome         TEXT    NOT NULL,
+    error_reason    TEXT,
+    waited_seconds  REAL,
+    elapsed_seconds REAL,
+    hops_towards    INTEGER,
+    hops_back       INTEGER,
+    weakest_snr     REAL,
+    result          TEXT
+);
+
+CREATE INDEX probes_by_node ON probes (gateway_id, node_num, sent_at);
+CREATE INDEX probes_by_job ON probes (job_id) WHERE job_id IS NOT NULL;
+CREATE INDEX probes_by_time ON probes (sent_at);
+"""
+
+MIGRATIONS: tuple[str, ...] = (_V1, _V2, _V3, _V4, _V5, _V6, _V7, _V8, _V9, _V10, _V11)

@@ -1,7 +1,8 @@
 """Requests that ask a remote node for fresh data: telemetry and traceroute.
 
 Both transmit on the mesh, so they are subject to the same read-only policy,
-rate limit and audit as sending a message.
+rate limit and audit as sending a message. Each attempt is also stored in the
+probes table, answered or not, which is what success rates are computed from.
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
+import anyio
 from meshtastic.protobuf import mesh_pb2, portnums_pb2, telemetry_pb2
 from pydantic import BaseModel, Field
 
@@ -26,7 +28,10 @@ from mesh_node_mcp.services.access import (
 )
 from mesh_node_mcp.services.audit import AuditLog
 from mesh_node_mcp.services.nodes import resolve_node, snake_keys, snapshot_nodes
+from mesh_node_mcp.services.pacing import FirmwarePacer, PacedKind
 from mesh_node_mcp.services.responses import BROADCAST_NUM, ResponseTracker
+from mesh_node_mcp.storage.database import Database
+from mesh_node_mcp.storage.repositories import ProbeRecord, insert_probe
 
 TOPIC_TELEMETRY = "meshtastic.receive.telemetry"
 TOPIC_TRACEROUTE = "meshtastic.receive.traceroute"
@@ -54,6 +59,7 @@ OUTCOME_DESCRIPTION = (
     "e.g. NO_RESPONSE when the node does not provide this data); no_response: nothing "
     "arrived before the timeout"
 )
+WAITED_DESCRIPTION = "Seconds spent waiting for the firmware's spacing before sending"
 
 
 class TelemetryRequestResult(BaseModel):
@@ -64,6 +70,7 @@ class TelemetryRequestResult(BaseModel):
     outcome: RequestOutcome = Field(description=OUTCOME_DESCRIPTION)
     error_reason: str | None = None
     metrics: dict[str, Any] | None = None
+    waited_seconds: float = Field(default=0.0, description=WAITED_DESCRIPTION)
     elapsed_seconds: float
 
 
@@ -89,6 +96,7 @@ class TracerouteResult(BaseModel):
     back: list[RouteHop] | None = Field(
         default=None, description="Path from the destination back to the gateway, when reported"
     )
+    waited_seconds: float = Field(default=0.0, description=WAITED_DESCRIPTION)
     elapsed_seconds: float
 
 
@@ -105,6 +113,23 @@ class _Target:
         return node_id(self.num)
 
 
+@dataclass(frozen=True, slots=True)
+class _Sent:
+    target: _Target
+    packet_id: int
+    at: int
+    waited_seconds: float
+
+
+@dataclass(frozen=True, slots=True)
+class JobContext:
+    """Ties a request to a background job, which waits out the rate limit instead of failing."""
+
+    job_id: str
+    on_commit: Callable[[], None]
+    """Called right before the request is handed to the gateway; it cannot be withdrawn after."""
+
+
 class DiagnosticsService:
     def __init__(
         self,
@@ -113,12 +138,17 @@ class DiagnosticsService:
         responses: ResponseTracker,
         limiter: MeshRateLimiter,
         audit: AuditLog,
+        *,
+        database: Database | None = None,
+        pacer: FirmwarePacer | None = None,
     ) -> None:
         self._caller = caller
         self._statuses = statuses
         self._responses = responses
         self._limiter = limiter
         self._audit = audit
+        self._database = database
+        self._pacer = pacer or FirmwarePacer()
 
     async def request_telemetry(
         self,
@@ -128,20 +158,24 @@ class DiagnosticsService:
         telemetry_type: TelemetryType = "device",
         timeout_seconds: float = DEFAULT_REPLY_TIMEOUT_SECONDS,
         principal: str | None = None,
+        job: JobContext | None = None,
     ) -> TelemetryRequestResult:
-        parameters = {"node": node, "telemetry_type": telemetry_type}
+        parameters = _parameters(job, node=node, telemetry_type=telemetry_type)
         started = time.monotonic()
-        target, packet_id = await self._transmit(
+        sent = await self._transmit(
             "telemetry_request",
+            "telemetry",
             gateway,
             node,
             parameters,
             principal,
+            job,
             lambda i, t: send_telemetry_request(i, t, telemetry_type),
         )
+        target = sent.target
         outcome = await self._responses.wait_for_response(
             gateway,
-            packet_id,
+            sent.packet_id,
             topic=TOPIC_TELEMETRY,
             source_num=target.num,
             timeout_seconds=timeout_seconds,
@@ -158,16 +192,32 @@ class DiagnosticsService:
             outcome=_outcome(outcome.received, outcome.error_reason),
             error_reason=outcome.error_reason,
             metrics=metrics,
+            waited_seconds=sent.waited_seconds,
             elapsed_seconds=round(time.monotonic() - started, 1),
         )
         await self._record(
             "telemetry_request",
             gateway,
-            target.id,
             parameters,
             principal,
             result.outcome,
             result.error_reason,
+            ProbeRecord(
+                gateway_id=gateway,
+                node_num=target.num,
+                node_id=target.id,
+                operation="telemetry",
+                telemetry_type=telemetry_type,
+                job_id=None if job is None else job.job_id,
+                principal=principal,
+                sent_at=sent.at,
+                finished_at=int(time.time()),
+                outcome=result.outcome,
+                error_reason=result.error_reason,
+                waited_seconds=result.waited_seconds,
+                elapsed_seconds=result.elapsed_seconds,
+                result=None if metrics is None else {"metrics": metrics},
+            ),
         )
         return result
 
@@ -178,15 +228,17 @@ class DiagnosticsService:
         *,
         timeout_seconds: float = DEFAULT_REPLY_TIMEOUT_SECONDS,
         principal: str | None = None,
+        job: JobContext | None = None,
     ) -> TracerouteResult:
-        parameters = {"node": node}
+        parameters = _parameters(job, node=node)
         started = time.monotonic()
-        target, packet_id = await self._transmit(
-            "traceroute", gateway, node, parameters, principal, send_traceroute
+        sent = await self._transmit(
+            "traceroute", "traceroute", gateway, node, parameters, principal, job, send_traceroute
         )
+        target = sent.target
         outcome = await self._responses.wait_for_response(
             gateway,
-            packet_id,
+            sent.packet_id,
             topic=TOPIC_TRACEROUTE,
             source_num=target.num,
             timeout_seconds=timeout_seconds,
@@ -218,44 +270,72 @@ class DiagnosticsService:
             error_reason=outcome.error_reason,
             towards=towards,
             back=back,
+            waited_seconds=sent.waited_seconds,
             elapsed_seconds=round(time.monotonic() - started, 1),
         )
+        received = outcome.reply is not None
+        snrs = [hop.snr_db for hop in towards[1:] + (back or [])[1:] if hop.snr_db is not None]
         await self._record(
             "traceroute",
             gateway,
-            target.id,
             parameters,
             principal,
             result.outcome,
             result.error_reason,
+            ProbeRecord(
+                gateway_id=gateway,
+                node_num=target.num,
+                node_id=target.id,
+                operation="traceroute",
+                job_id=None if job is None else job.job_id,
+                principal=principal,
+                sent_at=sent.at,
+                finished_at=int(time.time()),
+                outcome=result.outcome,
+                error_reason=result.error_reason,
+                waited_seconds=result.waited_seconds,
+                elapsed_seconds=result.elapsed_seconds,
+                hops_towards=len(towards) - 1 if received else None,
+                hops_back=len(back) - 1 if back else None,
+                weakest_snr=min(snrs, default=None),
+                result=(
+                    {
+                        "towards": [hop.model_dump() for hop in towards],
+                        "back": None if back is None else [hop.model_dump() for hop in back],
+                    }
+                    if received
+                    else None
+                ),
+            ),
         )
         return result
 
     async def _transmit(
         self,
         action: str,
+        kind: PacedKind,
         gateway: str,
         node: str,
         parameters: dict[str, Any],
         principal: str | None,
+        job: JobContext | None,
         send: Callable[[MeshInterfaceLike, _Target], int],
-    ) -> tuple[_Target, int]:
+    ) -> _Sent:
         try:
             ensure_writable(lookup_status(self._statuses, gateway))
             target = await call_gateway(self._caller, gateway, lambda i: plan_target(i, node))
-            retry_after = self._limiter.try_acquire(gateway)
-            if retry_after is not None:
-                raise ToolFailure(
-                    "rate_limited",
-                    f"too many transmissions on gateway '{gateway}'",
-                    hint=f"Retry in {retry_after:.0f} seconds.",
+            async with self._pacer.turn(gateway, kind) as turn:
+                await self._acquire_airtime(gateway, wait=job is not None)
+                if job is not None:
+                    job.on_commit()
+                sent_at = int(time.time())
+                packet_id = await call_gateway(
+                    self._caller,
+                    gateway,
+                    lambda i: send(i, target),
+                    timeout_seconds=SEND_TIMEOUT_SECONDS,
                 )
-            packet_id = await call_gateway(
-                self._caller,
-                gateway,
-                lambda i: send(i, target),
-                timeout_seconds=SEND_TIMEOUT_SECONDS,
-            )
+                turn.sent = True
         except ToolFailure as failure:
             await self._audit.record(
                 action=action,
@@ -267,27 +347,43 @@ class DiagnosticsService:
                 detail=str(failure),
             )
             raise
-        return target, packet_id
+        return _Sent(target, packet_id, sent_at, turn.waited_seconds)
+
+    async def _acquire_airtime(self, gateway: str, *, wait: bool) -> None:
+        while (retry_after := self._limiter.try_acquire(gateway)) is not None:
+            if not wait:
+                raise ToolFailure(
+                    "rate_limited",
+                    f"too many transmissions on gateway '{gateway}'",
+                    hint=f"Retry in {retry_after:.0f} seconds.",
+                )
+            await anyio.sleep(retry_after)
 
     async def _record(
         self,
         action: str,
         gateway: str,
-        target: str,
         parameters: dict[str, Any],
         principal: str | None,
         outcome: RequestOutcome,
         error_reason: str | None,
+        probe: ProbeRecord,
     ) -> None:
         await self._audit.record(
             action=action,
             principal=principal,
             gateway_id=gateway,
-            target=target,
+            target=probe.node_id,
             parameters=parameters,
             outcome="failure" if outcome == "failed" else "success",
             detail=outcome + (f" ({error_reason})" if error_reason else ""),
         )
+        if self._database is not None:
+            await self._database.run(lambda conn: insert_probe(conn, probe))
+
+
+def _parameters(job: JobContext | None, **values: Any) -> dict[str, Any]:
+    return values if job is None else {**values, "job_id": job.job_id}
 
 
 def plan_target(interface: MeshInterfaceLike, ref: str) -> _Target:

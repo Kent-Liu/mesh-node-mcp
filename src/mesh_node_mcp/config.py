@@ -138,6 +138,8 @@ DEFAULT_MESSAGE_RETENTION_DAYS = 30
 DEFAULT_WATCH_RETENTION_DAYS = 90
 DEFAULT_WEBHOOK_FAILURE_RETENTION_DAYS = 7
 DEFAULT_ARRIVAL_RETENTION_DAYS = 7
+# Matches the watch retention, so traceroute success can be read over the same span.
+DEFAULT_PROBE_RETENTION_DAYS = 90
 
 
 class StorageConfig(_Model):
@@ -148,6 +150,7 @@ class StorageConfig(_Model):
         default=DEFAULT_WEBHOOK_FAILURE_RETENTION_DAYS, ge=1
     )
     arrival_retention_days: int = Field(default=DEFAULT_ARRIVAL_RETENTION_DAYS, ge=1)
+    probe_retention_days: int = Field(default=DEFAULT_PROBE_RETENTION_DAYS, ge=1)
 
 
 class LoggingConfig(_Model):

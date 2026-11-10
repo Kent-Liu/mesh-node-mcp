@@ -31,7 +31,9 @@ metrics need a sensor); otherwise the result is `failed` with NO_RESPONSE or
 On SHORT_* and MEDIUM_* modem presets an answer normally arrives within 30
 seconds, and one that has not arrived by then rarely comes at all, so the
 default wait is 35 seconds. Raise timeout_seconds for LONG_* presets, where each
-hop takes much longer on air.
+hop takes much longer on air. The firmware drops a telemetry request sent within
+10 seconds of the previous one, so the service waits for that spacing first
+(waited_seconds).
 
 Risk: write. Transmits on the mesh and uses shared airtime; rate limited per
 gateway, refused on read-only gateways, and recorded in the audit log.
@@ -46,8 +48,10 @@ seconds, and one that has not arrived by then rarely comes at all, so the
 default wait is 35 seconds. Raise timeout_seconds for LONG_* presets or long
 multi-hop routes, where each hop takes much longer on air.
 
-Relays that cannot decrypt the request are shown as `unknown`. Firmware limits
-how often traceroutes may be sent, so avoid repeating it in quick succession.
+Relays that cannot decrypt the request are shown as `unknown`. The firmware
+drops a traceroute sent within 30 seconds of the previous one, so the service
+waits until that much time has passed before sending (waited_seconds says how
+long). For several nodes use probe_start instead.
 
 Risk: write. Transmits on the mesh and uses shared airtime; rate limited per
 gateway, refused on read-only gateways, and recorded in the audit log.

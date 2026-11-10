@@ -33,6 +33,8 @@ from mesh_node_mcp.services.node_config import NodeConfigService
 from mesh_node_mcp.services.node_settings import NodeSettingsService
 from mesh_node_mcp.services.nodes import HeardTracker, NodeService
 from mesh_node_mcp.services.operations import OperationRunner
+from mesh_node_mcp.services.pacing import FirmwarePacer
+from mesh_node_mcp.services.probes import ProbeJobService
 from mesh_node_mcp.services.registry import Services
 from mesh_node_mcp.services.remote import RemoteService
 from mesh_node_mcp.services.remote_admin import RemoteAdminSender
@@ -45,6 +47,7 @@ from mesh_node_mcp.storage.database import Database
 from mesh_node_mcp.storage.repositories import (
     delete_arrivals_before,
     delete_messages_before,
+    delete_probes_before,
     delete_samples_before,
     delete_webhook_failures_before,
 )
@@ -109,6 +112,10 @@ async def serve(config: AppConfig) -> None:
         failure_retention_days=config.storage.webhook_failure_retention_days,
     )
     messages = MessageService(manager, manager, database, responses, limiter, audit)
+    diagnostics = DiagnosticsService(
+        manager, manager, responses, limiter, audit, database=database, pacer=FirmwarePacer()
+    )
+    probes = ProbeJobService(manager, manager, database, diagnostics, audit)
     chat = ChatService(manager, manager, database, messages, webhooks)
     remote = RemoteService(
         manager,
@@ -132,7 +139,7 @@ async def serve(config: AppConfig) -> None:
     services = Services(
         gateways=GatewayService(manager),
         gateway_admin=GatewayAdminService(
-            manager, database, runner, [watch, webhooks, chat, heard, arrivals]
+            manager, database, runner, [watch, webhooks, chat, heard, arrivals, probes]
         ),
         nodes=NodeService(manager, heard, arrivals),
         channels=ChannelService(manager),
@@ -143,7 +150,8 @@ async def serve(config: AppConfig) -> None:
         backups=BackupService(manager, manager, runner, admin, database, audit),
         device=DeviceActionService(manager, manager, runner, admin),
         messages=messages,
-        diagnostics=DiagnosticsService(manager, manager, responses, limiter, audit),
+        diagnostics=diagnostics,
+        probes=probes,
         discovery=DiscoveryService(config.discovery, manager, audit),
         watch=watch,
         webhooks=webhooks,
@@ -153,6 +161,7 @@ async def serve(config: AppConfig) -> None:
     await services.gateway_admin.restore()
     await services.watch.restore()
     await services.webhooks.restore()
+    await probes.restore()
     mcp_server = create_mcp_server(services, config.safety)
     app = build_asgi_app(config, mcp_server)
     uvicorn_config = uvicorn.Config(
@@ -182,6 +191,7 @@ async def serve(config: AppConfig) -> None:
             tg.start_soon(webhooks.run)
             tg.start_soon(chat.run)
             tg.start_soon(remote.run)
+            tg.start_soon(probes.run)
             tg.start_soon(retention_loop, database, config.storage)
             tg.start_soon(manager.run)
             await server.serve()
@@ -197,6 +207,7 @@ async def retention_loop(database: Database, storage: StorageConfig) -> None:
             ("messages", storage.message_retention_days, delete_messages_before),
             ("samples", storage.watch_retention_days, delete_samples_before),
             ("arrival buckets", storage.arrival_retention_days, delete_arrivals_before),
+            ("probes", storage.probe_retention_days, delete_probes_before),
             (
                 "webhook failures",
                 storage.webhook_failure_retention_days,

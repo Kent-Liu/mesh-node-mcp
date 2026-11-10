@@ -59,9 +59,12 @@ for the last packet; and the newest stored device telemetry as battery_percent,
 voltage and battery_updated_at. battery_percent is null on external power
 (external_power is true). Over the last `since_hours` hours it reports
 window_samples split into window_lora and window_mqtt by the path each packet
-took, and battery_change, the battery percent at the end minus the start
-(external power excluded). All times are UTC. A node never heard has zero samples
-and null readings.
+took, battery_change, the battery percent at the end minus the start
+(external power excluded), and traceroute_attempts and traceroute_received, the
+traceroutes sent to the node by the traceroute tool or probe jobs and how many
+were answered; requests that never left the gateway are not counted.
+last_traceroute_at and last_traceroute_outcome describe the newest one of any
+age. All times are UTC. A node never heard has zero samples and null readings.
 
 Risk: read-only. Does not transmit on the mesh.
 """

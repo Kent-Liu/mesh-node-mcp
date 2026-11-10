@@ -66,6 +66,10 @@ storage:
   watch_retention_days: 90
   # How long failed webhook deliveries are listed by webhook_failures.
   webhook_failure_retention_days: 7
+  # How long per-node packet counts by path are kept (node_list path window).
+  arrival_retention_days: 7
+  # How long traceroute and telemetry attempts and probe jobs are kept.
+  probe_retention_days: 90
 
 logging:
   level: INFO

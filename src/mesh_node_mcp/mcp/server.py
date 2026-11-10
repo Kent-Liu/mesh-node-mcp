@@ -15,6 +15,7 @@ from mesh_node_mcp.mcp.tools import (
     gateways,
     messages,
     nodes,
+    probes,
     remote,
     security,
     settings,
@@ -54,6 +55,7 @@ def create_mcp_server(services: Services, safety: SafetyConfig | None = None) ->
     config.register(tools, services.node_config)
     messages.register(tools, services.messages)
     diagnostics.register(tools, services.diagnostics)
+    probes.register(tools, services.probes)
     watch.register(tools, services.watch)
     webhooks.register(tools, services.webhooks)
     chat.register(tools, services.chat)

@@ -97,11 +97,14 @@ TLS 的反向代理連線，不要把 8080 port 直接開放到網際網路。
 | `telemetry_get` | read | 閘道節點最近收到的 telemetry |
 | `telemetry_request` | write | 向節點請求最新 telemetry |
 | `traceroute` | write | 追蹤到節點的路徑 |
+| `probe_start` | write | 以背景工作對多個節點送 traceroute 或 telemetry 請求 |
+| `probe_status` | read | 批次探測工作的進度與各節點結果 |
+| `probe_cancel` | write | 停止執行中的批次探測工作 |
 | `message_send` | write | 發送文字訊息到 channel 或節點，並追蹤 ACK |
 | `message_list` | read | 收到與送出的訊息 |
 | `watch_add` | write | 保存某個節點送來的資料，供趨勢查詢 |
 | `watch_remove` | write | 停止保存某個節點的封包 |
-| `watch_list` | read | 監看中的節點與健康摘要：是否仍在 NodeDB、最後聽到、電量與供電來源、時窗內依路徑的封包數與電量變化 |
+| `watch_list` | read | 監看中的節點與健康摘要：是否仍在 NodeDB、最後聽到、電量與供電來源、時窗內依路徑的封包數、電量變化與 traceroute 成功次數 |
 | `watch_history` | read | 監看節點的歷史：欄位趨勢或原始樣本 |
 | `webhook_set` | write | 註冊此 token 的 https 端點、簽章金鑰與選填的 Authorization header |
 | `webhook_remove` | write | 移除此 token 的端點與其所有訂閱 |

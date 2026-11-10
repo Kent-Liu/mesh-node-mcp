@@ -58,7 +58,7 @@ MCP 2026-07-28 協定版本改為無狀態設計，對本專案有以下影響�
 | Sampling、Roots、Logging 列為 deprecated | 不使用；日誌輸出至 stdout |
 | `tools/list` 應以固定順序回傳 | 工具註冊順序固定 |
 | Multi Round-Trip Requests（elicitation） | 不作為高風險操作確認的唯一機制，因為並非所有 client 都支援；以確認碼為主 |
-| tasks 改為官方擴充（`io.modelcontextprotocol/tasks`） | C-7 非同步工作優先評估採用此擴充，client 支援不足時退回 job id 查詢工具 |
+| tasks 改為官方擴充（`io.modelcontextprotocol/tasks`） | 不採用：目前連線的 Agent 只讀取工具結果的文字內容，不支援此擴充。C-7 以 job id 加上查詢與取消工具實作（6-2） |
 | Streamable HTTP 請求本文上限 4 MiB | 工具參數皆為小型資料，不受影響 |
 | server 主動送出的通知需要 client 保持連線，且通知不會讓 Agent 開始新的一輪 | 不以 MCP 通知傳遞新訊息；事件通知採 webhook（6-5），對話模式採等待型工具，client 有 webhook 端點時改由 webhook 觸發（6-6） |
 
@@ -287,6 +287,8 @@ SQLite 資料庫位於 `/data/mesh-node-mcp.db`（WAL 模式）。服務共用�
 | `watch_list` | 各閘道節點的監看名單（W-1），含節點最後已知的名稱（W-7） |
 | `node_samples` | 監看節點的封包樣本（W-2），依保留天數定期清除 |
 | `arrival_buckets` | 每個閘道節點、每個節點、每 10 分鐘一格的收包次數，分無線電與 MQTT 兩種路徑；依 `storage.arrival_retention_days` 定期清除 |
+| `probe_jobs` | 批次探測工作（C-7）：目標節點、狀態與起訖時間 |
+| `probes` | 每次 traceroute 與 telemetry 請求的結果，含沒有回應的嘗試；與已結束的工作一起依 `storage.probe_retention_days` 定期清除 |
 | `webhook_endpoints` | 各 token 的 webhook 端點（E-1），含簽章金鑰、選填的 Authorization 值與最近一次派送結果 |
 | `webhook_subscriptions` | webhook 訂閱（E-4） |
 | `webhook_failures` | webhook 派送失敗紀錄（E-9），依保留天數定期清除 |
@@ -311,6 +313,9 @@ SQLite 資料庫位於 `/data/mesh-node-mcp.db`（WAL 模式）。服務共用�
 - 等待回應預設 35 秒，Agent 可用 `timeout_seconds` 拉長。實測在 SHORT_*、MEDIUM_* 預設下回應通常 30 秒內到達，超過 30 秒仍未到達的幾乎不會再到；LONG_* 預設每一跳的空中時間長得多，工具說明提示 Agent 視情況拉長。
 - traceroute 的 SNR 由韌體以 dB×4 回報，-128 表示未知；無法辨識的轉發節點（`0xFFFFFFFF`）顯示為 `unknown`。
 - 訊息、telemetry 請求與 traceroute 共用同一個速率限制器，同一閘道節點的發送額度合併計算。
+- 韌體的 client API（`PhoneAPI::handleToRadioPacket`，2.7.15 起確認）會丟棄距上一個 traceroute 不到 30 秒的 traceroute，以及距上一個 telemetry 不到 10 秒的 telemetry 封包；丟棄時沒有能對應到請求的錯誤，只會表現為沒有回應。`FirmwarePacer` 依閘道節點與種類排隊，等到間隔（再加 2 秒餘裕）後才送出，等待秒數以 `waited_seconds` 回報。被拒絕、沒有送出的請求不影響下一個請求的時間。
+- 每次 traceroute 與 telemetry 請求都寫入 `probes`，不論有無回應：結果、錯誤原因、去程與回程跳數、路徑上最低的 SNR，以及完整路徑或 telemetry 數值。稽核紀錄只表示送出過，成功率要從這裡計算；`watch_list` 以此回報各節點時窗內的 traceroute 次數與回應次數，不計沒有送出的請求。
+- 批次探測（C-7）：`probe_start` 解析目標節點（明確清單，或 `watched=true` 取該閘道節點的監看名單；不在 NodeDB 的節點與閘道節點自身列為 skipped），寫入 `probe_jobs` 後立即回傳 job id，由 `ProbeJobService` 的背景工作逐一呼叫同一套診斷流程。速率限制不足時工作會等待而不是失敗。每個閘道節點同時只有一個工作；工作執行中再次 `probe_start` 會回錯誤並指出執行中的 job id，因此重試啟動不會送出第二批。`probe_cancel` 只中斷尚在等待輪到的請求，已送出的請求會等到回應或逾時，結果照常保存；其餘節點記為 `not_sent`。移除閘道節點時取消其工作；服務重新啟動時，仍標示為執行中的工作改為 `interrupted`。
 
 ### 6-3 稽核紀錄
 
@@ -445,6 +450,7 @@ storage:
   watch_retention_days: 90
   webhook_failure_retention_days: 7
   arrival_retention_days: 7
+  probe_retention_days: 90
 
 logging:
   level: INFO
@@ -514,6 +520,8 @@ logging:
 │   ├── services/
 │   │   ├── audit.py             # 稽核紀錄
 │   │   ├── diagnostics.py       # telemetry 請求與 traceroute
+│   │   ├── pacing.py            # 依韌體限制排定 traceroute 與 telemetry 的送出間隔
+│   │   ├── probes.py            # 批次探測背景工作
 │   │   ├── discovery.py         # 探索結果、使用中檢查與稽核
 │   │   ├── responses.py         # 依 requestId 對應 ACK 與回應
 │   │   ├── operations.py        # 變更流程（唯讀、差異、確認、稽核）

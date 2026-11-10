@@ -54,6 +54,7 @@ from mesh_node_mcp.services.node_config import NodeConfigService
 from mesh_node_mcp.services.node_settings import NodeSettingsService
 from mesh_node_mcp.services.nodes import NodeService
 from mesh_node_mcp.services.operations import OperationRunner
+from mesh_node_mcp.services.probes import ProbeJobService
 from mesh_node_mcp.services.registry import Services
 from mesh_node_mcp.services.remote import RemoteService
 from mesh_node_mcp.services.remote_admin import RemoteAdminSender
@@ -497,7 +498,7 @@ def make_message_service(
     service = MessageService(
         caller, source, database, acks, limiter, audit, late_ack_seconds=late_ack_seconds
     )
-    diagnostics = DiagnosticsService(caller, source, acks, limiter, audit)
+    diagnostics = DiagnosticsService(caller, source, acks, limiter, audit, database=database)
     runner = OperationRunner(source, ConfirmationStore(120), audit)
     admin = AdminSender(caller, acks)
     return MessageFixture(service, database, acks, limiter, diagnostics, runner, admin)
@@ -862,6 +863,9 @@ def make_fixture(
         device=DeviceActionService(caller, source, fixture.runner, fixture.admin),
         messages=fixture.service,
         diagnostics=fixture.diagnostics,
+        probes=ProbeJobService(
+            caller, source, fixture.database, fixture.diagnostics, AuditLog(fixture.database)
+        ),
         discovery=DiscoveryService(DiscoveryConfig(), source, AuditLog(fixture.database)),
         watch=watch,
         webhooks=webhooks,

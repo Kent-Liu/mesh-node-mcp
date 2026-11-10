@@ -109,11 +109,14 @@ risk of that call.
 | `telemetry_get` | read | Latest telemetry the gateway has received |
 | `telemetry_request` | write | Ask a node for fresh telemetry |
 | `traceroute` | write | Trace the route to a node |
+| `probe_start` | write | Traceroute or request telemetry from several nodes in a background job |
+| `probe_status` | read | Progress and per-node results of probe jobs |
+| `probe_cancel` | write | Stop a running probe job |
 | `message_send` | write | Send a text message to a channel or a node, with ACK tracking |
 | `message_list` | read | Messages received and sent |
 | `watch_add` | write | Keep what a node sends, for trend queries |
 | `watch_remove` | write | Stop keeping a node's packets |
-| `watch_list` | read | Watched nodes with a health summary: in the NodeDB or not, last heard, battery and power source, packets by path and battery change over a window |
+| `watch_list` | read | Watched nodes with a health summary: in the NodeDB or not, last heard, battery and power source, packets by path, battery change and traceroute success over a window |
 | `watch_history` | read | A watched node's history as a field trend or as raw samples |
 | `webhook_set` | write | Register this token's https endpoint, signing secret and optional Authorization header |
 | `webhook_remove` | write | Remove this token's endpoint and its subscriptions |
