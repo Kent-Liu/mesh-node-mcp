@@ -145,7 +145,7 @@ async def serve(config: AppConfig) -> None:
         channels=ChannelService(manager),
         channel_admin=ChannelAdminService(manager, runner, admin, audit),
         node_config=NodeConfigService(manager),
-        settings=NodeSettingsService(manager, manager, runner, admin),
+        settings=NodeSettingsService(manager, manager, runner, admin, watched),
         keys=SecurityKeyService(manager, runner, admin),
         backups=BackupService(manager, manager, runner, admin, database, audit),
         device=DeviceActionService(manager, manager, runner, admin),

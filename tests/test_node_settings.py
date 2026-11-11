@@ -375,6 +375,195 @@ def test_gateway_cannot_flag_itself() -> None:
     assert info.value.code == "invalid_argument"
 
 
+# --- removing and adding nodes -------------------------------------------------
+
+KEY_A = base64.b64encode(bytes(range(1, 33))).decode()
+KEY_B = base64.b64encode(bytes(range(101, 133))).decode()
+
+
+def contact_link(contact: admin_pb2.SharedContact) -> str:
+    # Same encoding as the SDK's Node.getContactURL.
+    encoded = base64.urlsafe_b64encode(contact.SerializeToString()).decode().rstrip("=")
+    return f"https://meshtastic.org/v/#{encoded}"
+
+
+def test_remove_node_deletes_the_entry_everywhere() -> None:
+    s = Setup()
+    result = s.run("remove_node", "gw", "RR1")
+    assert result.status is OperationStatus.APPLIED and result.risk is Risk.WRITE
+    assert [(c.path, c.current, c.new) for c in result.changes] == [
+        ("!0000a001.in_nodedb", True, False)
+    ]
+    assert any("favorite" in w for w in result.warnings)
+    assert s.iface.admin_messages[0].remove_by_nodenum == 0xA001
+    assert "!0000a001" not in s.iface.nodes and 0xA001 not in s.iface.nodesByNum
+    with pytest.raises(ToolFailure) as info:
+        s.run("remove_node", "gw", "!0000a001")
+    assert info.value.code == "node_not_found"
+    assert s.audit()[-1]["action"] == "node_remove"
+
+
+def test_gateway_cannot_remove_itself() -> None:
+    s = Setup()
+    with pytest.raises(ToolFailure) as info:
+        s.run("remove_node", "gw", "Test Node")
+    assert info.value.code == "invalid_argument" and s.iface.sent == []
+
+
+def test_removing_a_watched_node_keeps_it_on_the_watch_list() -> None:
+    s = Setup()
+    anyio.run(lambda: s.services.watch.add("gw", "!0000a002", principal="desktop"))
+    result = s.run("remove_node", "gw", "!0000a002")
+    assert any("watch list" in w for w in result.warnings)
+    listed = anyio.run(lambda: s.services.watch.list_entries("gw"))
+    assert [(e.node, e.name) for e in listed.entries] == [("!0000a002", "Valley Base")]
+
+
+def test_add_unknown_node_with_key() -> None:
+    s = Setup()
+    result = s.run(
+        "add_node",
+        "gw",
+        node_id="0000b001",
+        long_name="Hill Top",
+        short_name="HT",
+        public_key=KEY_A,
+        role="router",
+    )
+    assert result.status is OperationStatus.APPLIED and result.risk is Risk.WRITE
+    changes = {c.path: (c.current, c.new) for c in result.changes}
+    assert changes["!0000b001.in_nodedb"] == (False, True)
+    assert changes["!0000b001.public_key"] == (None, KEY_A)
+    assert changes["!0000b001.favorite"] == (False, True)
+    assert "!0000b001.ignored" not in changes
+    assert any("favorite" in w for w in result.warnings)
+
+    contact = s.iface.admin_messages[0].add_contact
+    assert contact.node_num == 0xB001 and contact.user.id == "!0000b001"
+    assert contact.user.role == config_pb2.Config.DeviceConfig.Role.ROUTER
+    assert contact.user.public_key == bytes(range(1, 33))
+    # The SDK copy shows the node at once, under its id and its number.
+    entry = s.iface.nodes["!0000b001"]
+    assert s.iface.nodesByNum[0xB001] is entry
+    assert entry["user"]["longName"] == "Hill Top" and entry["isFavorite"] is True
+    listed = anyio.run(lambda: s.services.nodes.list_nodes("gw", name_contains="Hill"))
+    assert [n.id for n in listed.nodes] == ["!0000b001"]
+
+
+def test_add_keeps_fields_the_caller_left_out() -> None:
+    s = Setup()
+    s.run("add_node", "gw", node_id="!0000a002", public_key=KEY_A)
+    user = s.iface.admin_messages[0].add_contact.user
+    # The firmware replaces the stored user as a whole.
+    assert (user.long_name, user.short_name) == ("Valley Base", "VB")
+    assert user.role == config_pb2.Config.DeviceConfig.Role.ROUTER
+
+
+def test_add_without_new_values_is_no_change() -> None:
+    s = Setup()
+    result = s.run("add_node", "gw", node_id="!0000a001", short_name="RR1")
+    assert result.status is OperationStatus.NO_CHANGE and s.iface.sent == []
+
+
+def test_replacing_a_stored_key_needs_confirmation() -> None:
+    s = Setup()
+    s.iface.nodes["!0000a002"]["user"]["publicKey"] = KEY_A
+    preview = s.run("add_node", "gw", node_id="!0000a002", public_key=KEY_B)
+    assert preview.status is OperationStatus.CONFIRMATION_REQUIRED
+    assert preview.risk is Risk.DANGEROUS and s.iface.sent == []
+    assert any("node_remove" in w for w in preview.warnings)
+    applied = s.run(
+        "add_node",
+        "gw",
+        node_id="!0000a002",
+        public_key=KEY_B,
+        confirmation_code=preview.confirmation_code,
+    )
+    assert applied.status is OperationStatus.APPLIED
+    assert s.iface.nodes["!0000a002"]["user"]["publicKey"] == KEY_B
+
+
+def test_manually_verified_key_is_only_replaced_when_asked() -> None:
+    s = Setup()
+    entry = s.iface.nodes["!0000a002"]
+    entry["user"]["publicKey"] = KEY_A
+    entry["isKeyManuallyVerified"] = True
+    with pytest.raises(ToolFailure) as info:
+        s.run("add_node", "gw", node_id="!0000a002", public_key=KEY_B)
+    assert info.value.code == "invalid_argument" and s.iface.sent == []
+    # Names alone leave the verified key as it is.
+    s.run("add_node", "gw", node_id="!0000a002", long_name="Valley Base 2")
+    assert s.iface.admin_messages[0].add_contact.user.public_key == bytes(range(1, 33))
+    preview = s.run("add_node", "gw", node_id="!0000a002", public_key=KEY_B, manually_verified=True)
+    assert preview.status is OperationStatus.CONFIRMATION_REQUIRED
+
+
+def test_add_from_contact_link() -> None:
+    s = Setup()
+    shared = admin_pb2.SharedContact(node_num=0xB002, manually_verified=True)
+    shared.user.long_name, shared.user.short_name = "Harbor", "HB"
+    shared.user.public_key = bytes(range(1, 33))
+    link = contact_link(shared)
+    result = s.run("add_node", "gw", contact_url=link)
+    assert result.status is OperationStatus.APPLIED
+    sent = s.iface.admin_messages[0].add_contact
+    assert sent.node_num == 0xB002 and sent.manually_verified is True
+    assert sent.user.long_name == "Harbor" and sent.user.id == "!0000b002"
+    assert s.iface.nodes["!0000b002"]["isKeyManuallyVerified"] is True
+
+    with pytest.raises(ToolFailure) as info:
+        s.run("add_node", "gw", contact_url=link, long_name="Other")
+    assert info.value.code == "invalid_argument"
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {},
+        {"node_id": "!0000b003", "contact_url": "https://meshtastic.org/v/#AA"},
+        {"contact_url": "https://meshtastic.org/e/#notacontact"},
+        {"contact_url": "no link at all"},
+        {"node_id": "Hill Top"},
+        {"node_id": "!ffffffff"},
+        {"node_id": "0"},
+        {"node_id": f"!{GATEWAY_NUM:08x}"},
+        {"node_id": "!0000b003", "short_name": "TOOLONG"},
+        {"node_id": "!0000b003", "public_key": "c2hvcnQ="},
+        {"node_id": "!0000b003", "role": "KING"},
+        {"node_id": "!0000b003", "hw_model": "NOT_A_BOARD"},
+        {"node_id": "!0000b003", "public_key": KEY_A, "ignored": True},
+    ],
+)
+def test_add_rejects_bad_arguments(arguments: dict[str, Any]) -> None:
+    s = Setup()
+    with pytest.raises(ToolFailure) as info:
+        s.run("add_node", "gw", **arguments)
+    assert info.value.code == "invalid_argument" and s.iface.sent == []
+
+
+def test_add_as_ignored_drops_key_and_favorite() -> None:
+    s = Setup()
+    s.iface.nodes["!0000a001"]["user"]["publicKey"] = KEY_A
+    result = s.run("add_node", "gw", node_id="!0000a001", ignored=True)
+    changes = {c.path: (c.current, c.new) for c in result.changes}
+    assert changes["!0000a001.ignored"] == (False, True)
+    assert changes["!0000a001.favorite"] == (True, False)
+    assert changes["!0000a001.public_key"] == (KEY_A, None)
+    # Dropping a key is what node_set_ignored does too, so no confirmation.
+    assert result.status is OperationStatus.APPLIED
+    entry = s.iface.nodes["!0000a001"]
+    assert entry["isIgnored"] is True and "publicKey" not in entry["user"]
+
+
+def test_client_base_gateway_does_not_favorite_added_nodes() -> None:
+    s = Setup()
+    s.iface.localNode.localConfig.device.role = config_pb2.Config.DeviceConfig.Role.CLIENT_BASE
+    result = s.run("add_node", "gw", node_id="!0000b004", long_name="Shed")
+    assert "!0000b004.favorite" not in {c.path for c in result.changes}
+    entry = s.iface.nodes["!0000b004"]
+    assert "isFavorite" not in entry and entry["lastHeard"] > 0
+
+
 # --- through MCP ----------------------------------------------------------------
 
 
@@ -411,3 +600,19 @@ def test_tool_errors_are_reported() -> None:
     result = anyio.run(scenario)
     assert result.is_error is True
     assert "invalid_argument" in result.content[0].text
+
+
+def test_node_add_tool_through_mcp() -> None:
+    iface = FakeInterface()
+    services, _ = make_fixture(DirectCaller({"gw": iface}))
+
+    async def scenario() -> Any:
+        async with Client(create_mcp_server(services)) as client:
+            return await client.call_tool(
+                "node_add", {"gateway": "gw", "node_id": "!0000b005", "long_name": "Pier"}
+            )
+
+    result = anyio.run(scenario)
+    assert result.is_error is False
+    assert result.structured_content["status"] == "applied"
+    assert iface.nodes["!0000b005"]["user"]["longName"] == "Pier"

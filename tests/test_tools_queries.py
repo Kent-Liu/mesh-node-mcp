@@ -82,6 +82,8 @@ def test_tools_are_listed_in_stable_order_with_declared_risk() -> None:
         "position_clear_fixed",
         "node_set_favorite",
         "node_set_ignored",
+        "node_remove",
+        "node_add",
         "security_regenerate_keys",
         "security_set_keys",
         "config_backup",

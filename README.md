@@ -143,6 +143,8 @@ risk of that call.
 | `position_clear_fixed` | write | Clear the fixed position |
 | `node_set_favorite` | write | Mark or unmark a favorite node |
 | `node_set_ignored` | write | Ignore or unignore a node |
+| `node_remove` | write | Delete one node from the NodeDB (not the gateway itself) |
+| `node_add` | dangerous | Add or update a node in the NodeDB, from fields or a contact link; replacing a stored public key needs confirmation |
 | `security_regenerate_keys` | dangerous | Have the node generate a new key pair |
 | `security_set_keys` | dangerous | Put a known key pair back, for example after a firmware update reset it |
 | `config_backup` | read | Back up a node's full configuration, keys and channels into the service |

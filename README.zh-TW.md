@@ -131,6 +131,8 @@ TLS 的反向代理連線，不要把 8080 port 直接開放到網際網路。
 | `position_clear_fixed` | write | 清除固定座標 |
 | `node_set_favorite` | write | 加入或移除最愛節點 |
 | `node_set_ignored` | write | 忽略或取消忽略節點 |
+| `node_remove` | write | 從 NodeDB 刪除單一節點（不含閘道節點自己） |
+| `node_add` | dangerous | 以欄位或聯絡人連結在 NodeDB 新增或更新節點；取代已保存的公鑰需確認 |
 | `security_regenerate_keys` | dangerous | 要求節點重新產生金鑰對 |
 | `security_set_keys` | dangerous | 設定已知的金鑰對，例如韌體更新重置金鑰後還原 |
 | `config_backup` | read | 將節點完整設定、金鑰與 channel 備份到服務中 |

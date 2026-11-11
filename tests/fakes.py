@@ -835,12 +835,13 @@ def make_fixture(
         if isinstance(iface, FakeInterface):
             answer_admin(iface, fixture.acks, gateway_id=gateway_id)
     source = StaticStatusSource(statuses)
+    watched = WatchSet()
     watch = WatchService(
         caller,
         source,
         fixture.database,
         fixture.runner,
-        WatchSet(),
+        watched,
         retention_days=DEFAULT_WATCH_RETENTION_DAYS,
     )
     webhooks = make_webhook_service(caller, statuses, fixture.database)
@@ -860,7 +861,7 @@ def make_fixture(
             caller, fixture.runner, fixture.admin, AuditLog(fixture.database)
         ),
         node_config=NodeConfigService(caller),
-        settings=NodeSettingsService(caller, source, fixture.runner, fixture.admin),
+        settings=NodeSettingsService(caller, source, fixture.runner, fixture.admin, watched),
         keys=SecurityKeyService(caller, fixture.runner, fixture.admin),
         backups=BackupService(
             caller,
