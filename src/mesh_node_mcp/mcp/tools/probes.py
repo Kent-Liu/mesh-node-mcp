@@ -53,7 +53,9 @@ every node: received (answered), failed (the mesh reported an error, see
 error_reason), no_response (nothing arrived before the timeout), not_sent (the
 request never left the gateway; error_reason is cancelled or an error code
 such as gateway_not_connected or node_not_found) and pending (not probed yet).
-Results follow the job's node order. For traceroutes, hops_towards and
+Results follow the job's node order. waited_seconds is the time a request
+waited for the firmware's spacing and elapsed_seconds the time from its send to
+the answer or the timeout. For traceroutes, hops_towards and
 hops_back count the links each way (back is null when the firmware did not
 report the return path) and weakest_snr_db is the lowest link SNR on the route.
 detail=full adds the routes hop by hop and the telemetry metrics. Times are UTC.

@@ -98,6 +98,7 @@ class Setup:
             AuditLog(self.fx.database),
             database=self.fx.database,
             pacer=self.pacer,
+            clock=self.time.clock,
         )
         self.jobs = ProbeJobService(
             self.caller,
@@ -172,6 +173,23 @@ def test_a_traceroute_waits_out_the_firmware_spacing() -> None:
     assert setup.time.sleeps == [27.0]
     assert (first.waited_seconds, second.waited_seconds) == (0.0, 27.0)
     assert second.outcome == "received"
+
+
+def test_elapsed_time_starts_when_the_request_is_sent() -> None:
+    setup = Setup()
+    setup.iface.on_send = None
+
+    async def scenario():
+        await setup.diagnostics.traceroute("gw", "RR1", timeout_seconds=0.01)
+        setup.time.now += 5
+        return await setup.diagnostics.traceroute("gw", "VB", timeout_seconds=0.01)
+
+    second = anyio.run(scenario)
+    # Time spent waiting for the firmware's spacing is reported apart, so the
+    # elapsed time stays the time the mesh took to answer, or not.
+    assert second.waited_seconds == 27.0
+    assert second.elapsed_seconds < 1
+    assert setup.probes()[1]["elapsed_seconds"] < 1
 
 
 def test_telemetry_has_its_own_shorter_spacing() -> None:
@@ -261,6 +279,8 @@ def test_a_job_probes_each_node_in_turn() -> None:
     assert (first.hops_towards, first.hops_back, first.weakest_snr_db) == (2, 2, -2.0)
     assert first.towards is not None and first.towards[-1].node_id == "!0000a002"
     assert setup.time.sleeps == [32.0]
+    assert [r.waited_seconds for r in status.results] == [0.0, 32.0]
+    assert all(r.elapsed_seconds is not None and r.elapsed_seconds < 1 for r in status.results)
     assert {row["job_id"] for row in setup.probes()} == {started.job_id}
     actions = [row["action"] for row in setup.fx.database.run_sync(recent_audit)]
     assert actions == ["traceroute", "traceroute", "probe_start"]

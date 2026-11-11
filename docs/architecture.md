@@ -313,7 +313,7 @@ SQLite 資料庫位於 `/data/mesh-node-mcp.db`（WAL 模式）。服務共用�
 - 等待回應預設 35 秒，Agent 可用 `timeout_seconds` 拉長。實測在 SHORT_*、MEDIUM_* 預設下回應通常 30 秒內到達，超過 30 秒仍未到達的幾乎不會再到；LONG_* 預設每一跳的空中時間長得多，工具說明提示 Agent 視情況拉長。
 - traceroute 的 SNR 由韌體以 dB×4 回報，-128 表示未知；無法辨識的轉發節點（`0xFFFFFFFF`）顯示為 `unknown`。
 - 訊息、telemetry 請求與 traceroute 共用同一個速率限制器，同一閘道節點的發送額度合併計算。
-- 韌體的 client API（`PhoneAPI::handleToRadioPacket`，2.7.15 起確認）會丟棄距上一個 traceroute 不到 30 秒的 traceroute，以及距上一個 telemetry 不到 10 秒的 telemetry 封包；丟棄時沒有能對應到請求的錯誤，只會表現為沒有回應。`FirmwarePacer` 依閘道節點與種類排隊，等到間隔（再加 2 秒餘裕）後才送出，等待秒數以 `waited_seconds` 回報。被拒絕、沒有送出的請求不影響下一個請求的時間。
+- 韌體的 client API（`PhoneAPI::handleToRadioPacket`，2.7.15 起確認）會丟棄距上一個 traceroute 不到 30 秒的 traceroute，以及距上一個 telemetry 不到 10 秒的 telemetry 封包；丟棄時沒有能對應到請求的錯誤，只會表現為沒有回應。`FirmwarePacer` 依閘道節點與種類排隊，等到間隔（再加 2 秒餘裕）後才送出，等待秒數以 `waited_seconds` 回報。`elapsed_seconds` 從送出那一刻起算，不含這段等待，所以仍代表 mesh 的回應時間。被拒絕、沒有送出的請求不影響下一個請求的時間。
 - 每次 traceroute 與 telemetry 請求都寫入 `probes`，不論有無回應：結果、錯誤原因、去程與回程跳數、路徑上最低的 SNR，以及完整路徑或 telemetry 數值。稽核紀錄只表示送出過，成功率要從這裡計算；`watch_list` 以此回報各節點時窗內的 traceroute 次數與回應次數，不計沒有送出的請求。
 - 批次探測（C-7）：`probe_start` 解析目標節點（明確清單，或 `watched=true` 取該閘道節點的監看名單；不在 NodeDB 的節點與閘道節點自身列為 skipped），寫入 `probe_jobs` 後立即回傳 job id，由 `ProbeJobService` 的背景工作逐一呼叫同一套診斷流程。速率限制不足時工作會等待而不是失敗。每個閘道節點同時只有一個工作；工作執行中再次 `probe_start` 會回錯誤並指出執行中的 job id，因此重試啟動不會送出第二批。`probe_cancel` 只中斷尚在等待輪到的請求，已送出的請求會等到回應或逾時，結果照常保存；其餘節點記為 `not_sent`。移除閘道節點時取消其工作；服務重新啟動時，仍標示為執行中的工作改為 `interrupted`。
 

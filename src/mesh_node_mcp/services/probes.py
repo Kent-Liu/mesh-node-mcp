@@ -34,6 +34,8 @@ from mesh_node_mcp.services.access import (
 )
 from mesh_node_mcp.services.audit import AuditLog
 from mesh_node_mcp.services.diagnostics import (
+    ELAPSED_DESCRIPTION,
+    WAITED_DESCRIPTION,
     DiagnosticsService,
     JobContext,
     RouteHop,
@@ -89,7 +91,8 @@ class ProbeItem(BaseModel):
     outcome: ItemOutcome
     error_reason: str | None = None
     sent_at: datetime | None = None
-    elapsed_seconds: float | None = None
+    waited_seconds: float | None = Field(default=None, description=WAITED_DESCRIPTION)
+    elapsed_seconds: float | None = Field(default=None, description=ELAPSED_DESCRIPTION)
     hops_towards: int | None = None
     hops_back: int | None = None
     weakest_snr_db: float | None = None
@@ -523,6 +526,7 @@ def _item(
         outcome=probe.outcome,  # pyright: ignore[reportArgumentType]
         error_reason=probe.error_reason,
         sent_at=None if probe.outcome == "not_sent" else _moment(probe.sent_at),
+        waited_seconds=probe.waited_seconds,
         elapsed_seconds=probe.elapsed_seconds,
         hops_towards=probe.hops_towards,
         hops_back=probe.hops_back,

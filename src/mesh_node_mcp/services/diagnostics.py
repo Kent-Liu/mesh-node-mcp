@@ -60,6 +60,9 @@ OUTCOME_DESCRIPTION = (
     "arrived before the timeout"
 )
 WAITED_DESCRIPTION = "Seconds spent waiting for the firmware's spacing before sending"
+ELAPSED_DESCRIPTION = (
+    "Seconds from sending the request to the answer or the timeout; waited_seconds is not included"
+)
 
 
 class TelemetryRequestResult(BaseModel):
@@ -71,7 +74,7 @@ class TelemetryRequestResult(BaseModel):
     error_reason: str | None = None
     metrics: dict[str, Any] | None = None
     waited_seconds: float = Field(default=0.0, description=WAITED_DESCRIPTION)
-    elapsed_seconds: float
+    elapsed_seconds: float = Field(description=ELAPSED_DESCRIPTION)
 
 
 class RouteHop(BaseModel):
@@ -97,7 +100,7 @@ class TracerouteResult(BaseModel):
         default=None, description="Path from the destination back to the gateway, when reported"
     )
     waited_seconds: float = Field(default=0.0, description=WAITED_DESCRIPTION)
-    elapsed_seconds: float
+    elapsed_seconds: float = Field(description=ELAPSED_DESCRIPTION)
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +121,8 @@ class _Sent:
     target: _Target
     packet_id: int
     at: int
+    started: float
+    """Clock reading right before the send; the wait for an answer is timed from here."""
     waited_seconds: float
 
 
@@ -141,6 +146,7 @@ class DiagnosticsService:
         *,
         database: Database | None = None,
         pacer: FirmwarePacer | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._caller = caller
         self._statuses = statuses
@@ -149,6 +155,7 @@ class DiagnosticsService:
         self._audit = audit
         self._database = database
         self._pacer = pacer or FirmwarePacer()
+        self._clock = clock
 
     async def request_telemetry(
         self,
@@ -161,7 +168,6 @@ class DiagnosticsService:
         job: JobContext | None = None,
     ) -> TelemetryRequestResult:
         parameters = _parameters(job, node=node, telemetry_type=telemetry_type)
-        started = time.monotonic()
         sent = await self._transmit(
             "telemetry_request",
             "telemetry",
@@ -193,7 +199,7 @@ class DiagnosticsService:
             error_reason=outcome.error_reason,
             metrics=metrics,
             waited_seconds=sent.waited_seconds,
-            elapsed_seconds=round(time.monotonic() - started, 1),
+            elapsed_seconds=round(self._clock() - sent.started, 1),
         )
         await self._record(
             "telemetry_request",
@@ -231,7 +237,6 @@ class DiagnosticsService:
         job: JobContext | None = None,
     ) -> TracerouteResult:
         parameters = _parameters(job, node=node)
-        started = time.monotonic()
         sent = await self._transmit(
             "traceroute", "traceroute", gateway, node, parameters, principal, job, send_traceroute
         )
@@ -271,7 +276,7 @@ class DiagnosticsService:
             towards=towards,
             back=back,
             waited_seconds=sent.waited_seconds,
-            elapsed_seconds=round(time.monotonic() - started, 1),
+            elapsed_seconds=round(self._clock() - sent.started, 1),
         )
         received = outcome.reply is not None
         snrs = [hop.snr_db for hop in towards[1:] + (back or [])[1:] if hop.snr_db is not None]
@@ -329,6 +334,7 @@ class DiagnosticsService:
                 if job is not None:
                     job.on_commit()
                 sent_at = int(time.time())
+                started = self._clock()
                 packet_id = await call_gateway(
                     self._caller,
                     gateway,
@@ -347,7 +353,7 @@ class DiagnosticsService:
                 detail=str(failure),
             )
             raise
-        return _Sent(target, packet_id, sent_at, turn.waited_seconds)
+        return _Sent(target, packet_id, sent_at, started, turn.waited_seconds)
 
     async def _acquire_airtime(self, gateway: str, *, wait: bool) -> None:
         while (retry_after := self._limiter.try_acquire(gateway)) is not None:
