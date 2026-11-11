@@ -111,6 +111,7 @@
 | F-24 | 設定常用 module config（telemetry、store & forward 等）。 | 後續 |
 | F-25 | reboot、shutdown、factory reset、NodeDB reset（高風險操作，見第 6 節）。 | v1 |
 | F-36 | 管理閘道節點的金鑰對：要求節點重新產生，或以私鑰設定（還原備份或手動填入；公鑰由私鑰推算，另給公鑰時僅作比對）。韌體更新常會重置金鑰，需能還原原本的金鑰，其他節點才認得此節點。 | v1 |
+| F-38 | 在閘道節點的 NodeDB 刪除單一節點（`remove_by_nodenum`），或手動加入、更新節點（`add_contact`：名稱、硬體型號、role、公鑰，可輸入聯絡人連結）。不可刪除閘道節點自己。 | v1 |
 
 ### 5-4 遠端管理
 

@@ -201,6 +201,7 @@ MCP 2026-07-28 協定版本改為無狀態設計，對本專案有以下影響�
 | TCP 閘道節點的連線 | `network.wifi_enabled`、`wifi_ssid`、`wifi_psk`、`eth_enabled`、`address_mode`、`ipv4_config`、`power.is_power_saving` |
 | Serial 閘道節點的連線 | `security.serial_enabled` |
 | Channel | 既有 channel 的名稱或金鑰變更（節點以名稱與金鑰的雜湊辨識 channel）、刪除 channel、以 replace 模式匯入 channel URL 或匯入時變更 radio 設定 |
+| NodeDB | `node_add` 取代閘道節點已保存的不同公鑰 |
 | 裝置動作 | reboot、shutdown、factory reset、NodeDB reset，一律需確認 |
 
 連線類欄位設錯時節點會脫離本服務，通常需要現場處理，因此依閘道節點的連線方式列為高風險。
@@ -271,6 +272,22 @@ MCP 2026-07-28 協定版本改為無狀態設計，對本專案有以下影響�
 - 逾時的請求交給背景工作繼續等，送出後 5 分鐘內到達的回覆仍更新可管理節點清單；最愛變更收到目標節點的拒絕時回復為變更前的項目，收到接受（會回覆的韌體）時改為「已接受」，閘道節點的 `MAX_RETRANSMIT` 不改變項目。
 - 可管理節點清單（`remote_nodes`）以閘道節點的 node num 與公鑰為鍵：信任是對閘道節點的金鑰對而言，閘道節點換金鑰後舊的信任狀態不再適用，清單只列出目前金鑰的項目，並回報其他金鑰留下的筆數。信任狀態：收到授權通過的回覆（包括 `ADMIN_BAD_SESSION_KEY`，passkey 檢查在授權之後）為 `trusted`；被拒絕授權為 `not_trusted`；尚未有結論為 `unknown`。送不到與逾時不改變信任狀態，只記錄為最後錯誤。
 - 影子清單（`remote_favorites`、`remote_favorite_snapshots`）屬於節點（node num），不屬於閘道節點。查詢時先以每個已連線閘道節點自身的 NodeDB 更新其快照（直連快照取代該節點先前所有項目），再加上之後經由服務的變更。信任狀態第一次變為 `trusted` 且已知目標角色不是 `CLIENT_BASE` 時，記錄一筆「推斷」的項目（管理端閘道節點），並在結果中提醒。
+
+### 5-10 NodeDB 節點的新增與刪除（F-38）
+
+`node_remove`、`node_add` 只作用於閘道節點自己的 NodeDB，與最愛、忽略一樣以 AdminMessage 經 USB/TCP 送出。官方 SDK 對應 `Node.removeNode`、`Node.addContactURL`（CLI 的 `--remove-node`、`--add-contact`）。
+
+韌體行為（`AdminModule`、`NodeDB::removeNodeByNum`、`NodeDB::addFromContact`，2.7.15 與 master 相同）：
+
+- `remove_by_nodenum` 不檢查是否為節點自己，也不檢查節點是否存在（不存在時什麼都不做），刪除後立即存檔，不重新開機。最愛、忽略、公鑰與手動驗證標記都存在該筆紀錄中，會一起消失；節點下次被聽到時重新加入。
+- `add_contact` 以聯絡人中的 user 整筆取代已保存的 user，未帶的欄位會被清空。`should_ignore` 時設為忽略、取消最愛並清除公鑰、裝置數據與位置；否則設為最愛以免 NodeDB 滿時被淘汰（閘道節點角色為 `CLIENT_BASE` 時改為把 last heard 設為現在），`manually_verified` 時加上手動驗證標記。已保存的公鑰有手動驗證標記、聯絡人未帶 `manually_verified` 且公鑰不同時，整個指令被忽略。NodeDB 已滿時先淘汰一筆最舊且非最愛、非忽略、非手動驗證的紀錄（優先選沒有公鑰的）。
+
+服務的做法：
+
+- 刪除：以名稱或 id 解析節點，拒絕閘道節點自己。成功後從 SDK 副本的 `nodes` 與 `nodesByNum` 移除，`node_list` 與節點解析立即反映。結果提醒失去的最愛、忽略、手動驗證標記與公鑰；節點在監看名單中時保留監看項目並提醒。風險為 `write`。
+- 新增：輸入 `node_id` 加欄位，或聯絡人連結（解碼方式與 CLI 相同，不可再帶其他欄位）。以 `node_id` 輸入時，未指定的欄位以閘道節點目前保存的值補齊，避免韌體整筆取代時清空名稱或公鑰。預覽依韌體規則推算結果（最愛、忽略、公鑰、手動驗證），手動驗證的公鑰會被韌體忽略的情況直接拒絕，不送出。
+- 取代閘道節點已保存的不同公鑰需確認（`dangerous`），其餘為 `write`：韌體只保留第一次學到的公鑰，錯的公鑰會一直留到該筆紀錄被刪除，期間對方解不開閘道節點送的加密 DM。
+- 成功後依同樣規則更新 SDK 副本，新節點同時加入 `nodes` 與 `nodesByNum`。
 
 ## 6. 資料儲存
 
@@ -540,7 +557,7 @@ logging:
 │   │   ├── webhook_transport.py # webhook URL 與位址檢查、簽章、送出
 │   │   ├── chat.py              # 對話模式
 │   │   ├── node_config.py       # 讀取與匯出設定
-│   │   ├── node_settings.py     # owner、config 區段、固定座標、最愛與忽略
+│   │   ├── node_settings.py     # owner、config 區段、固定座標、最愛與忽略、新增與刪除節點
 │   │   ├── security_keys.py     # 重新產生與設定金鑰對
 │   │   ├── backups.py           # 設定快照與還原
 │   │   ├── channels.py          # 讀取 channel
