@@ -1,6 +1,6 @@
-"""Administering remote nodes through a gateway: trust checks, config reads and
-favorites, with the list of manageable nodes and a shadow copy of their
-favorites (F-26..F-29, F-33..F-35).
+"""Administering remote nodes through a gateway: trust checks, config reads,
+favorites and NodeDB entries, with the list of manageable nodes and a shadow
+copy of their favorites (F-26..F-29, F-33..F-35, F-39).
 
 Every request here transmits on the mesh, so it is refused on read-only
 gateways, rate limited and audited even when it only reads. Answers over
@@ -43,6 +43,13 @@ from mesh_node_mcp.safety.risk import Risk
 from mesh_node_mcp.services.access import GatewayCaller, call_gateway, lookup_status
 from mesh_node_mcp.services.audit import AuditLog
 from mesh_node_mcp.services.backups import CONFIG_TYPES, MODULE_TYPES
+from mesh_node_mcp.services.node_settings import (
+    ContactRequest,
+    contact_arguments,
+    merge_contact,
+    parse_contact_request,
+    read_stored_user,
+)
 from mesh_node_mcp.services.nodes import resolve_node, snapshot_nodes
 from mesh_node_mcp.services.operations import OperationPlan, OperationResult, OperationRunner
 from mesh_node_mcp.services.protobuf import message_to_dict
@@ -114,8 +121,9 @@ UNREACHABLE_HINT = (
 )
 SHADOW_NOTE = (
     "Shadow list: built from the node's own NodeDB while it was directly connected to "
-    "this service, plus changes made through remote_node_set_favorite. Changes made any "
-    "other way, for example in the phone app, are not reflected."
+    "this service, plus changes made through remote_node_set_favorite, remote_node_remove "
+    "and remote_node_add. Changes made any other way, for example in the phone app, are "
+    "not reflected."
 )
 UNKNOWN_NODE_WARNING = (
     "When the favorite node is missing from the remote node's own NodeDB, the command "
@@ -126,10 +134,26 @@ NO_ACK_WARNING = (
     "no refusal arrived within {seconds:.0f} seconds. A refusal within 5 minutes reverts "
     "the shadow list entry (remote_favorite_list)."
 )
+NO_ACK_COMMAND_WARNING = (
+    "Nodes do not acknowledge a command they carried out, so this cannot be confirmed; "
+    "no refusal arrived within {seconds:.0f} seconds."
+)
 MAX_RETRANSMIT_WARNING = (
     "The gateway reported MAX_RETRANSMIT. That is expected when no neighbour relays the "
     "packet, because the node does not acknowledge commands; the command may still have "
     "been carried out."
+)
+REMOVE_WARNING = (
+    "When the node is missing from the remote node's NodeDB, the command changes nothing "
+    "and the node does not say so. A removed node is added again once the remote node "
+    "hears it."
+)
+ADD_WARNING = (
+    "The remote node's NodeDB cannot be read, so fields left out are taken from this "
+    "gateway's own entry for the node, and the result cannot be previewed. The firmware "
+    "replaces the stored entry as a whole, marks the node as favorite (not on a "
+    "CLIENT_BASE node), and ignores the command if it holds a manually verified key that "
+    "differs. A wrong public key stays until the entry is removed."
 )
 AUTO_FAVORITE_WARNING = (
     "The node now accepts this gateway's admin commands and, as the firmware does for a "
@@ -137,7 +161,7 @@ AUTO_FAVORITE_WARNING = (
 )
 
 type ProbeOutcome = Literal["trusted", "not_trusted", "failed", "no_response"]
-type LateKind = Literal["contact", "probe", "favorite"]
+type LateKind = Literal["contact", "probe", "favorite", "command"]
 
 PROBE_OUTCOME_DESCRIPTION = (
     "trusted: the node answered, so it accepts this gateway's admin key; not_trusted: the "
@@ -270,6 +294,17 @@ class _Late:
     # For favorites: the shadow entry written for the command and the one it replaced.
     written: RemoteFavorite | None = None
     previous: RemoteFavorite | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _SentCommand:
+    target: RemoteTarget
+    answer: RemoteAnswer
+    record: RemoteNodeRecord
+    became_trusted: bool
+    acknowledged: bool
+    # The gateway gave up retransmitting (MAX_RETRANSMIT), which says nothing either way.
+    unacknowledged: bool
 
 
 class RemoteService:
@@ -456,59 +491,19 @@ class RemoteService:
         async def apply(planned: OperationPlan) -> dict[str, Any]:
             target: RemoteTarget = planned_target["target"]
             favorite_num: int = planned_target["num"]
-            became_trusted = await self._ensure_write_session(target)
-
-            def command() -> admin_pb2.AdminMessage:
-                if favorite:
-                    return admin_pb2.AdminMessage(set_favorite_node=favorite_num)
-                return admin_pb2.AdminMessage(remove_favorite_node=favorite_num)
-
-            answer = await self._sender.request(target, command())
-            if answer.state == "rejected" and answer.error_reason == "ADMIN_BAD_SESSION_KEY":
-                # The node restarted or dropped the passkey early; get a new one once.
-                self._sender.forget_session(target)
-                became_trusted |= await self._ensure_write_session(target)
-                answer = await self._sender.request(target, command())
-            record, trusted_now = await self._record_contact(target, answer, command=True)
-            unacknowledged = (
-                answer.state == "failed" and answer.error_reason in UNACKNOWLEDGED_REASONS
+            if favorite:
+                message = admin_pb2.AdminMessage(set_favorite_node=favorite_num)
+            else:
+                message = admin_pb2.AdminMessage(remove_favorite_node=favorite_num)
+            sent = await self._send_command(target, message)
+            written = await self._write_shadow(
+                sent, favorite_num, favorite, planned_target["previous"], principal
             )
-            if answer.state == "rejected" or (answer.state == "failed" and not unacknowledged):
-                raise _failure(answer, target, self._sender.command_wait_seconds)
-            acknowledged = answer.state == "answered"
-            written = RemoteFavorite(
-                node_num=target.num,
-                favorite_num=favorite_num,
-                is_favorite=favorite,
-                source="service",
-                state="accepted" if acknowledged else "unconfirmed",
-                updated_at=int(self._now()),
-                gateway_id=gateway,
-                principal=principal,
-            )
-            await self._database.run(lambda conn: upsert_remote_favorite(conn, written))
-            if unacknowledged:
-                planned.warnings.append(MAX_RETRANSMIT_WARNING)
-            elif not acknowledged:
-                self._watch(
-                    _Late(
-                        "favorite",
-                        target,
-                        answer.packet_id,
-                        answer.sent_at,
-                        None,
-                        written=written,
-                        previous=planned_target["previous"],
-                    )
-                )
-                planned.warnings.append(
-                    NO_ACK_WARNING.format(seconds=self._sender.command_wait_seconds)
-                )
-            planned.warnings.extend(_contact_warnings(record, became_trusted or trusted_now))
+            planned.warnings.extend(self._command_warnings(sent, shadow=True))
             return {
-                "remote_acknowledged": acknowledged,
+                "remote_acknowledged": sent.acknowledged,
                 "shadow_state": written.state,
-                "firmware_version": record.firmware,
+                "firmware_version": sent.record.firmware,
             }
 
         return await self._runner.run(
@@ -516,6 +511,195 @@ class RemoteService:
             risk=Risk.WRITE,
             gateway=gateway,
             parameters={"node": node, "favorite_node": favorite_node, "favorite": favorite},
+            principal=principal,
+            confirmation_code=None,
+            plan=plan,
+            apply=apply,
+            target=node,
+        )
+
+    async def remove_node(
+        self,
+        gateway: str,
+        node: str,
+        remove_node: str,
+        *,
+        principal: str | None,
+    ) -> OperationResult:
+        """Delete remove_node from the remote node's NodeDB (remove_by_nodenum)."""
+        planned_target: dict[str, Any] = {}
+
+        async def plan() -> OperationPlan:
+            target = await self._sender.resolve(gateway, node)
+            removed_num, removed_id = await call_gateway(
+                self._caller, gateway, lambda i: resolve_favorite(i, remove_node)
+            )
+            if removed_num == target.num:
+                raise ToolFailure("invalid_argument", "a node cannot remove itself from its NodeDB")
+            if removed_num == target.gateway_num:
+                raise ToolFailure(
+                    "invalid_argument",
+                    "removing the gateway from the remote node's NodeDB drops the gateway's "
+                    "public key there, and remote admin fails until the node learns it again",
+                )
+            shadow = await self._database.run(
+                lambda conn: get_remote_favorite(conn, target.num, removed_num)
+            )
+            planned_target.update(target=target, num=removed_num, previous=shadow)
+            return OperationPlan(
+                summary=(
+                    f"remove {removed_id} from the NodeDB of remote node {target.id} "
+                    f"through gateway '{gateway}'"
+                ),
+                changes=[
+                    FieldChange(path=f"{target.id}.nodedb.{removed_id}", current=None, new=False)
+                ],
+                # The remote NodeDB cannot be read, so the command is always sent.
+                is_action=True,
+                warnings=[REMOVE_WARNING],
+            )
+
+        async def apply(planned: OperationPlan) -> dict[str, Any]:
+            target: RemoteTarget = planned_target["target"]
+            removed_num: int = planned_target["num"]
+            previous: RemoteFavorite | None = planned_target["previous"]
+            sent = await self._send_command(
+                target, admin_pb2.AdminMessage(remove_by_nodenum=removed_num)
+            )
+            detail: dict[str, Any] = {
+                "remote_acknowledged": sent.acknowledged,
+                "firmware_version": sent.record.firmware,
+            }
+            # The favorite mark lives in the entry, so it goes with it.
+            if previous is not None and previous.is_favorite:
+                written = await self._write_shadow(sent, removed_num, False, previous, principal)
+                detail["shadow_state"] = written.state
+            else:
+                self._watch_command(sent)
+            planned.warnings.extend(self._command_warnings(sent, shadow="shadow_state" in detail))
+            return detail
+
+        return await self._runner.run(
+            action="remote_node_remove",
+            risk=Risk.WRITE,
+            gateway=gateway,
+            parameters={"node": node, "remove_node": remove_node},
+            principal=principal,
+            confirmation_code=None,
+            plan=plan,
+            apply=apply,
+            target=node,
+        )
+
+    async def add_node(
+        self,
+        gateway: str,
+        node: str,
+        *,
+        node_id: str | None = None,
+        contact_url: str | None = None,
+        long_name: str | None = None,
+        short_name: str | None = None,
+        public_key: str | None = None,
+        hw_model: str | None = None,
+        role: str | None = None,
+        ignored: bool = False,
+        manually_verified: bool = False,
+        principal: str | None,
+    ) -> OperationResult:
+        """Add or update a node in the remote node's NodeDB (add_contact)."""
+        user_fields, contact_args = contact_arguments(
+            node_id=node_id,
+            contact_url=contact_url,
+            long_name=long_name,
+            short_name=short_name,
+            public_key=public_key,
+            hw_model=hw_model,
+            role=role,
+            ignored=ignored,
+            manually_verified=manually_verified,
+        )
+        arguments = {"node": node, **contact_args}
+        planned_target: dict[str, Any] = {}
+
+        async def plan() -> OperationPlan:
+            request = parse_contact_request(
+                node_id=node_id,
+                contact_url=contact_url,
+                user_fields=user_fields,
+                ignored=ignored,
+                manually_verified=manually_verified,
+            )
+            target = await self._sender.resolve(gateway, node)
+            contact = await call_gateway(
+                self._caller, gateway, lambda i: _remote_contact(i, request)
+            )
+            if contact.node_num == target.num:
+                raise ToolFailure("invalid_argument", "a node cannot add itself to its NodeDB")
+            shadow = await self._database.run(
+                lambda conn: get_remote_favorite(conn, target.num, contact.node_num)
+            )
+            planned_target.update(target=target, contact=contact, previous=shadow)
+            added_id = contact.user.id
+            user = contact.user
+            new = {
+                "long_name": user.long_name or None,
+                "short_name": user.short_name or None,
+                "public_key": (
+                    base64.b64encode(user.public_key).decode()
+                    if user.public_key and not contact.should_ignore
+                    else None
+                ),
+                "ignored": contact.should_ignore,
+            }
+            if contact.manually_verified:
+                new["key_manually_verified"] = True
+            return OperationPlan(
+                summary=(
+                    f"add {added_id} to the NodeDB of remote node {target.id} "
+                    f"through gateway '{gateway}'"
+                    + (" as an ignored node" if contact.should_ignore else "")
+                ),
+                changes=[
+                    FieldChange(path=f"{target.id}.nodedb.{added_id}.{key}", current=None, new=v)
+                    for key, v in new.items()
+                ],
+                is_action=True,
+                warnings=[ADD_WARNING],
+            )
+
+        async def apply(planned: OperationPlan) -> dict[str, Any]:
+            target: RemoteTarget = planned_target["target"]
+            contact: admin_pb2.SharedContact = planned_target["contact"]
+            previous: RemoteFavorite | None = planned_target["previous"]
+            sent = await self._send_command(target, admin_pb2.AdminMessage(add_contact=contact))
+            detail: dict[str, Any] = {
+                "remote_acknowledged": sent.acknowledged,
+                "firmware_version": sent.record.firmware,
+            }
+            # NodeDB::addFromContact favorites the node unless it is ignored or the
+            # remote node is a CLIENT_BASE.
+            if contact.should_ignore:
+                favorite: bool | None = False if previous is not None else None
+            elif sent.record.role != NO_AUTO_FAVORITE_ROLE:
+                favorite = True
+            else:
+                favorite = None
+            if favorite is not None:
+                written = await self._write_shadow(
+                    sent, contact.node_num, favorite, previous, principal
+                )
+                detail["shadow_state"] = written.state
+            else:
+                self._watch_command(sent)
+            planned.warnings.extend(self._command_warnings(sent, shadow="shadow_state" in detail))
+            return detail
+
+        return await self._runner.run(
+            action="remote_node_add",
+            risk=Risk.WRITE,
+            gateway=gateway,
+            parameters=arguments,
             principal=principal,
             confirmation_code=None,
             plan=plan,
@@ -568,7 +752,7 @@ class RemoteService:
                 late.target,
                 answer,
                 probe=late.kind == "probe",
-                command=late.kind == "favorite",
+                command=late.kind in ("favorite", "command"),
             )
             if late.kind == "favorite" and late.written is not None:
                 await self._settle_favorite(late, answer)
@@ -597,6 +781,79 @@ class RemoteService:
                 delete_remote_favorite(conn, written.node_num, written.favorite_num)
 
         await self._database.run(settle)
+
+    async def _send_command(
+        self, target: RemoteTarget, message: admin_pb2.AdminMessage
+    ) -> _SentCommand:
+        """Send one admin command and raise unless it was sent and not refused."""
+        became_trusted = await self._ensure_write_session(target)
+        answer = await self._sender.request(target, message)
+        if answer.state == "rejected" and answer.error_reason == "ADMIN_BAD_SESSION_KEY":
+            # The node restarted or dropped the passkey early; get a new one once.
+            self._sender.forget_session(target)
+            became_trusted |= await self._ensure_write_session(target)
+            answer = await self._sender.request(target, message)
+        record, trusted_now = await self._record_contact(target, answer, command=True)
+        unacknowledged = answer.state == "failed" and answer.error_reason in UNACKNOWLEDGED_REASONS
+        if answer.state == "rejected" or (answer.state == "failed" and not unacknowledged):
+            raise _failure(answer, target, self._sender.command_wait_seconds)
+        return _SentCommand(
+            target=target,
+            answer=answer,
+            record=record,
+            became_trusted=became_trusted or trusted_now,
+            acknowledged=answer.state == "answered",
+            unacknowledged=unacknowledged,
+        )
+
+    async def _write_shadow(
+        self,
+        sent: _SentCommand,
+        favorite_num: int,
+        is_favorite: bool,
+        previous: RemoteFavorite | None,
+        principal: str | None,
+    ) -> RemoteFavorite:
+        written = RemoteFavorite(
+            node_num=sent.target.num,
+            favorite_num=favorite_num,
+            is_favorite=is_favorite,
+            source="service",
+            state="accepted" if sent.acknowledged else "unconfirmed",
+            updated_at=int(self._now()),
+            gateway_id=sent.target.gateway,
+            principal=principal,
+        )
+        await self._database.run(lambda conn: upsert_remote_favorite(conn, written))
+        if not sent.acknowledged and not sent.unacknowledged:
+            self._watch(
+                _Late(
+                    "favorite",
+                    sent.target,
+                    sent.answer.packet_id,
+                    sent.answer.sent_at,
+                    None,
+                    written=written,
+                    previous=previous,
+                )
+            )
+        return written
+
+    def _watch_command(self, sent: _SentCommand) -> None:
+        if not sent.acknowledged and not sent.unacknowledged:
+            self._watch(
+                _Late("command", sent.target, sent.answer.packet_id, sent.answer.sent_at, None)
+            )
+
+    def _command_warnings(self, sent: _SentCommand, *, shadow: bool) -> list[str]:
+        warnings = []
+        if sent.unacknowledged:
+            warnings.append(MAX_RETRANSMIT_WARNING)
+        elif not sent.acknowledged:
+            template = NO_ACK_WARNING if shadow else NO_ACK_COMMAND_WARNING
+            warnings.append(template.format(seconds=self._sender.command_wait_seconds))
+        warnings.extend(_contact_warnings(sent.record, sent.became_trusted))
+        return warnings
 
     def _watch(self, late: _Late) -> None:
         try:
@@ -988,3 +1245,11 @@ def _shadow(row: RemoteFavorite, names: dict[int, str | None]) -> ShadowFavorite
 
 def _time(epoch: int | None) -> datetime | None:
     return datetime.fromtimestamp(epoch, UTC) if epoch else None
+
+
+def _remote_contact(
+    interface: MeshInterfaceLike, request: ContactRequest
+) -> admin_pb2.SharedContact:
+    """Fill a contact for a remote node from what this gateway knows about the node."""
+    current = read_stored_user(interface, request.contact.node_num)
+    return merge_contact(request, current)

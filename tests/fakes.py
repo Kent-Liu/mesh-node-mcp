@@ -589,6 +589,7 @@ class FakeRemoteNode:
         self.module_config = build_module_config()
         self.nodedb = set(nodedb or ())
         self.favorites: set[int] = set()
+        self.contacts: dict[int, admin_pb2.SharedContact] = {}
         # True: nothing comes back from the node, as when its refusal is sent on a
         # primary channel the gateway does not share.
         self.silent = False
@@ -652,6 +653,19 @@ class FakeRemoteNode:
             return "NONE", None
         elif variant == "remove_favorite_node":
             self.favorites.discard(message.remove_favorite_node)
+            return "NONE", None
+        elif variant == "remove_by_nodenum":
+            self.nodedb.discard(message.remove_by_nodenum)
+            self.favorites.discard(message.remove_by_nodenum)
+            return "NONE", None
+        elif variant == "add_contact":
+            contact = message.add_contact
+            self.nodedb.add(contact.node_num)
+            self.contacts[contact.node_num] = contact
+            if contact.should_ignore:
+                self.favorites.discard(contact.node_num)
+            elif self.metadata.role != config_pb2.Config.DeviceConfig.Role.CLIENT_BASE:
+                self.favorites.add(contact.node_num)
             return "NONE", None
         else:
             return "NONE", None

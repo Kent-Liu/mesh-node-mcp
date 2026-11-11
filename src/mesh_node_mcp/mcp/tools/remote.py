@@ -106,11 +106,63 @@ REMOTE_FAVORITE_LIST_DESCRIPTION = """\
 Show a remote node's favorites as far as this service knows them. Remote nodes
 cannot be asked for their NodeDB, so this is a shadow list: a snapshot of the
 node's own NodeDB taken while it was directly connected to this service, plus
-changes made through remote_node_set_favorite. Each entry states its source and
+changes made through remote_node_set_favorite, remote_node_remove and
+remote_node_add. Each entry states its source and
 whether the node confirmed it; changes made any other way, for example in the
 phone app, are not reflected.
 
 Risk: read-only. Uses state already held by the service; nothing is sent on the mesh.
+"""
+
+_COMMAND_NOTE = """\
+Before the first command, and again once its session passkey is two minutes
+old, the service asks the node for its device metadata, so a call can take two
+round trips; it refuses nodes on firmware older than 2.7.15.
+
+Nodes never acknowledge a command they carried out; only refusals come back.
+So the call waits for a refusal for the configured command wait (30 seconds by
+default), then reports the command as sent with remote_acknowledged false. That
+is the normal outcome, not an error."""
+
+REMOTE_NODE_REMOVE_DESCRIPTION = f"""\
+Delete one node from a remote node's NodeDB, through a gateway, together with
+its favorite mark and stored public key there. The node is added again once
+the remote node hears it, so this clears a stale entry, for example an outdated
+public key that makes the two nodes unable to read each other's encrypted
+messages. Removing the remote node itself or this gateway is refused: without
+the gateway's key the remote node cannot read further admin commands.
+
+Remote NodeDBs cannot be read, so the command is always sent and nothing tells
+whether the node was there. A favorite in the shadow list (remote_favorite_list)
+is recorded as removed.
+
+{_COMMAND_NOTE}
+
+{_REMOTE_NOTE}
+
+{_TRANSMIT_RISK}
+"""
+
+REMOTE_NODE_ADD_DESCRIPTION = f"""\
+Add a node to a remote node's NodeDB, or replace the stored entry, through a
+gateway: names, hardware model, role and public key, so the remote node can
+exchange encrypted direct messages with it before hearing its NodeInfo. Give
+either `contact_url` (a contact link https://meshtastic.org/v/#...) or
+`node_id` with fields; with node_id, fields left out are taken from this
+gateway's own NodeDB entry for that node. Adding this gateway gives the remote
+node the gateway's current public key.
+
+The firmware replaces the stored entry as a whole and marks the node as
+favorite, which the shadow list records (not on a CLIENT_BASE node, and not
+with `ignored`, which drops the key). It silently ignores the command when it
+holds a manually verified key that differs, unless `manually_verified` is true.
+A wrong public key stays until the entry is removed with remote_node_remove.
+
+{_COMMAND_NOTE}
+
+{_REMOTE_NOTE}
+
+{_TRANSMIT_RISK}
 """
 
 REMOTE_ADMIN_KEY_INFO = ToolSpec(
@@ -143,6 +195,18 @@ REMOTE_NODE_SET_FAVORITE = ToolSpec(
     description=REMOTE_NODE_SET_FAVORITE_DESCRIPTION,
     risk=Risk.WRITE,
 )
+REMOTE_NODE_REMOVE = ToolSpec(
+    name="remote_node_remove",
+    title="Remove a node from a remote NodeDB",
+    description=REMOTE_NODE_REMOVE_DESCRIPTION,
+    risk=Risk.WRITE,
+)
+REMOTE_NODE_ADD = ToolSpec(
+    name="remote_node_add",
+    title="Add a node to a remote NodeDB",
+    description=REMOTE_NODE_ADD_DESCRIPTION,
+    risk=Risk.WRITE,
+)
 REMOTE_FAVORITE_LIST = ToolSpec(
     name="remote_favorite_list",
     title="Show a remote node's favorites",
@@ -156,6 +220,8 @@ SPECS = (
     REMOTE_NODE_LIST,
     REMOTE_CONFIG_GET,
     REMOTE_NODE_SET_FAVORITE,
+    REMOTE_NODE_REMOVE,
+    REMOTE_NODE_ADD,
     REMOTE_FAVORITE_LIST,
 )
 
@@ -212,6 +278,77 @@ def register(tools: ToolRegistrar, service: RemoteService) -> None:
         with reported_failures():
             return await service.set_favorite(
                 gateway, node, favorite_node, favorite=favorite, principal=principal_of(ctx)
+            )
+
+    @tools.tool(REMOTE_NODE_REMOVE)
+    async def remote_node_remove(
+        gateway: GatewayArg,
+        node: RemoteNodeArg,
+        remove_node: Annotated[
+            str,
+            Field(
+                description=(
+                    "Node to delete from the remote node's NodeDB: id such as !a1b2c3d4, "
+                    "hex, number or exact name"
+                )
+            ),
+        ],
+        ctx: Context,
+    ) -> OperationResult:
+        with reported_failures():
+            return await service.remove_node(
+                gateway, node, remove_node, principal=principal_of(ctx)
+            )
+
+    @tools.tool(REMOTE_NODE_ADD)
+    async def remote_node_add(
+        gateway: GatewayArg,
+        node: RemoteNodeArg,
+        ctx: Context,
+        node_id: Annotated[
+            str | None,
+            Field(description="Node to add: id such as !a1b2c3d4, 8-digit hex or decimal number"),
+        ] = None,
+        contact_url: Annotated[
+            str | None,
+            Field(description="Contact link https://meshtastic.org/v/#...; give nothing else"),
+        ] = None,
+        long_name: Annotated[
+            str | None, Field(description="Long name, up to 39 UTF-8 bytes")
+        ] = None,
+        short_name: Annotated[
+            str | None, Field(description="Short name, up to 4 UTF-8 bytes")
+        ] = None,
+        public_key: Annotated[
+            str | None, Field(description="The node's 32-byte public key in base64")
+        ] = None,
+        hw_model: Annotated[
+            str | None, Field(description="Hardware model enum name, for example HELTEC_V3")
+        ] = None,
+        role: Annotated[
+            str | None, Field(description="Device role enum name, for example CLIENT or ROUTER")
+        ] = None,
+        ignored: Annotated[
+            bool, Field(description="Add the node as ignored; its public key is dropped")
+        ] = False,
+        manually_verified: Annotated[
+            bool, Field(description="Mark the public key as checked with the node's owner")
+        ] = False,
+    ) -> OperationResult:
+        with reported_failures():
+            return await service.add_node(
+                gateway,
+                node,
+                node_id=node_id,
+                contact_url=contact_url,
+                long_name=long_name,
+                short_name=short_name,
+                public_key=public_key,
+                hw_model=hw_model,
+                role=role,
+                ignored=ignored,
+                manually_verified=manually_verified,
+                principal=principal_of(ctx),
             )
 
     @tools.tool(REMOTE_FAVORITE_LIST)

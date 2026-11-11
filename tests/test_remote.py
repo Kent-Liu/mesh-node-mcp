@@ -562,6 +562,128 @@ def test_late_refusal_restores_the_previous_shadow_entry() -> None:
     assert listed.nodes[0].trust == "not_trusted"
 
 
+def test_remote_remove_sends_remove_by_nodenum_and_drops_the_shadow_favorite() -> None:
+    rm = remote_fixture()
+    run(
+        lambda: rm.service.set_favorite("gw", REMOTE_ID, "!0000a001", favorite=True, principal=None)
+    )
+
+    result = run(lambda: rm.service.remove_node("gw", REMOTE_ID, "Ridge Relay", principal="agent"))
+
+    assert result.status == "applied"
+    assert rm.variants()[-1] == "remove_by_nodenum"
+    assert rm.sent[-1]["data"].session_passkey == rm.node._passkey
+    assert 0xA001 not in rm.node.nodedb and 0xA001 not in rm.node.favorites
+    assert result.detail is not None and result.detail["shadow_state"] == "unconfirmed"
+    shadow = run(lambda: rm.service.list_favorites("gw", REMOTE_ID))
+    assert [f.node for f in shadow.removed] == ["!0000a001"]
+    assert rm.audit()[0]["action"] == "remote_node_remove"
+
+
+def test_remote_remove_of_a_node_without_shadow_entry_writes_none() -> None:
+    rm = remote_fixture()
+
+    result = run(lambda: rm.service.remove_node("gw", REMOTE_ID, "!0000a002", principal=None))
+
+    assert result.detail is not None and "shadow_state" not in result.detail
+    assert any("cannot be confirmed" in w for w in result.warnings)
+    assert 0xA002 not in rm.node.nodedb
+    shadow = run(lambda: rm.service.list_favorites("gw", REMOTE_ID))
+    assert shadow.removed == []
+
+
+@pytest.mark.parametrize("ref", [REMOTE_ID, f"!{GATEWAY_NUM:08x}"])
+def test_remote_remove_refuses_the_node_itself_and_the_gateway(ref: str) -> None:
+    rm = remote_fixture()
+
+    with pytest.raises(ToolFailure) as info:
+        run(lambda: rm.service.remove_node("gw", REMOTE_ID, ref, principal=None))
+
+    assert info.value.code == "invalid_argument" and rm.sent == []
+
+
+def test_remote_add_fills_fields_from_the_gateways_entry() -> None:
+    rm = remote_fixture()
+    key = base64.b64encode(bytes(range(1, 33))).decode()
+
+    result = run(
+        lambda: rm.service.add_node(
+            "gw", REMOTE_ID, node_id="!0000a002", public_key=key, principal=None
+        )
+    )
+
+    assert result.status == "applied"
+    contact = rm.node.contacts[0xA002]
+    assert (contact.user.long_name, contact.user.short_name) == ("Valley Base", "VB")
+    assert contact.user.role == config_pb2.Config.DeviceConfig.Role.ROUTER
+    assert contact.user.public_key == bytes(range(1, 33))
+    assert 0xA002 in rm.node.favorites
+    shadow = run(lambda: rm.service.list_favorites("gw", REMOTE_ID))
+    assert {f.node: f.state for f in shadow.favorites}["!0000a002"] == "unconfirmed"
+
+
+def test_remote_add_of_the_gateway_sends_its_current_key() -> None:
+    rm = remote_fixture()
+    rm.iface.nodes[f"!{GATEWAY_NUM:08x}"]["user"]["publicKey"] = base64.b64encode(
+        GATEWAY_KEY
+    ).decode()
+
+    run(lambda: rm.service.add_node("gw", REMOTE_ID, node_id=f"!{GATEWAY_NUM:08x}", principal=None))
+
+    assert rm.node.contacts[GATEWAY_NUM].user.public_key == GATEWAY_KEY
+
+
+def test_remote_add_on_client_base_or_as_ignored_writes_no_new_favorite() -> None:
+    rm = remote_fixture(role=config_pb2.Config.DeviceConfig.Role.CLIENT_BASE)
+
+    result = run(
+        lambda: rm.service.add_node(
+            "gw", REMOTE_ID, node_id="!0000b001", long_name="Hill Top", principal=None
+        )
+    )
+    assert result.detail is not None and "shadow_state" not in result.detail
+
+    result = run(
+        lambda: rm.service.add_node(
+            "gw", REMOTE_ID, node_id="!0000b002", ignored=True, principal=None
+        )
+    )
+    assert rm.node.contacts[0xB002].should_ignore is True
+    shadow = run(lambda: rm.service.list_favorites("gw", REMOTE_ID))
+    assert shadow.favorites == [] and shadow.removed == []
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"node_id": REMOTE_ID},
+        {"node_id": "!0000b003", "contact_url": "https://meshtastic.org/v/#AA"},
+        {"node_id": "!0000b003", "short_name": "TOOLONG"},
+    ],
+)
+def test_remote_add_rejects_bad_arguments_before_sending(arguments: dict[str, Any]) -> None:
+    rm = remote_fixture()
+
+    with pytest.raises(ToolFailure) as info:
+        run(lambda: rm.service.add_node("gw", REMOTE_ID, principal=None, **arguments))
+
+    assert info.value.code == "invalid_argument" and rm.sent == []
+
+
+def test_remote_add_refused_by_an_untrusting_node() -> None:
+    rm = remote_fixture(trusted=False)
+
+    with pytest.raises(ToolFailure) as info:
+        run(
+            lambda: rm.service.add_node(
+                "gw", REMOTE_ID, node_id="!0000b001", long_name="Hill Top", principal=None
+            )
+        )
+
+    assert info.value.code == "remote_not_trusted"
+    assert rm.variants() == ["get_device_metadata_request"]
+
+
 def test_remote_config_get_returns_one_section_with_secrets_redacted() -> None:
     rm = remote_fixture()
 

@@ -160,6 +160,8 @@ risk of that call.
 | `remote_node_list` | read | Remote nodes probed or administered, trust state, last answer and error |
 | `remote_config_get` | write | Read one config section from a remote node |
 | `remote_node_set_favorite` | write | Mark or unmark a favorite on a remote node |
+| `remote_node_remove` | write | Delete a node from a remote node's NodeDB |
+| `remote_node_add` | write | Add or update a node in a remote node's NodeDB |
 | `remote_favorite_list` | read | A remote node's favorites as recorded by the service (shadow list) |
 | `discovery_serial_ports` | read | List serial ports and mark likely Meshtastic devices |
 | `discovery_serial_probe` | write | Identify the node on a serial port |

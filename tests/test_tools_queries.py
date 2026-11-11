@@ -99,6 +99,8 @@ def test_tools_are_listed_in_stable_order_with_declared_risk() -> None:
         "remote_node_list",
         "remote_config_get",
         "remote_node_set_favorite",
+        "remote_node_remove",
+        "remote_node_add",
         "remote_favorite_list",
         "discovery_serial_ports",
         "discovery_serial_probe",

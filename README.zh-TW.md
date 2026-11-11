@@ -148,6 +148,8 @@ TLS 的反向代理連線，不要把 8080 port 直接開放到網際網路。
 | `remote_node_list` | read | 探測或管理過的遠端節點、信任狀態、最後回覆與錯誤 |
 | `remote_config_get` | write | 讀取遠端節點的單一設定區段 |
 | `remote_node_set_favorite` | write | 在遠端節點加入或移除最愛 |
+| `remote_node_remove` | write | 從遠端節點的 NodeDB 刪除節點 |
+| `remote_node_add` | write | 在遠端節點的 NodeDB 新增或更新節點 |
 | `remote_favorite_list` | read | 服務記錄的遠端節點最愛清單（影子清單） |
 | `discovery_serial_ports` | read | 列出序列埠並標示疑似 Meshtastic 的裝置 |
 | `discovery_serial_probe` | write | 識別序列埠上的節點 |

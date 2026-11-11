@@ -444,27 +444,17 @@ class NodeSettingsService:
         confirmation_code: str | None = None,
     ) -> OperationResult:
         """Add a node to the gateway's NodeDB, or update one, with `add_contact`."""
-        user_fields = {
-            key: value
-            for key, value in (
-                ("long_name", long_name),
-                ("short_name", short_name),
-                ("public_key", public_key),
-                ("hw_model", hw_model),
-                ("role", role),
-            )
-            if value is not None
-        }
-        arguments: dict[str, Any] = {
-            key: value
-            for key, value in (("node_id", node_id), ("contact_url", contact_url))
-            if value is not None
-        }
-        arguments.update(user_fields)
-        if ignored:
-            arguments["ignored"] = True
-        if manually_verified:
-            arguments["manually_verified"] = True
+        user_fields, arguments = contact_arguments(
+            node_id=node_id,
+            contact_url=contact_url,
+            long_name=long_name,
+            short_name=short_name,
+            public_key=public_key,
+            hw_model=hw_model,
+            role=role,
+            ignored=ignored,
+            manually_verified=manually_verified,
+        )
         prepared: dict[str, Any] = {}
 
         async def plan() -> OperationPlan:
@@ -706,6 +696,44 @@ class ContactOutcome:
         )
 
 
+def contact_arguments(
+    *,
+    node_id: str | None,
+    contact_url: str | None,
+    long_name: str | None,
+    short_name: str | None,
+    public_key: str | None,
+    hw_model: str | None,
+    role: str | None,
+    ignored: bool,
+    manually_verified: bool,
+) -> tuple[dict[str, str], dict[str, Any]]:
+    """The user fields the caller gave, and every argument given, for the audit
+    log and the confirmation binding."""
+    user_fields = {
+        key: value
+        for key, value in (
+            ("long_name", long_name),
+            ("short_name", short_name),
+            ("public_key", public_key),
+            ("hw_model", hw_model),
+            ("role", role),
+        )
+        if value is not None
+    }
+    arguments: dict[str, Any] = {
+        key: value
+        for key, value in (("node_id", node_id), ("contact_url", contact_url))
+        if value is not None
+    }
+    arguments.update(user_fields)
+    if ignored:
+        arguments["ignored"] = True
+    if manually_verified:
+        arguments["manually_verified"] = True
+    return user_fields, arguments
+
+
 def parse_contact_request(
     *,
     node_id: str | None,
@@ -797,14 +825,8 @@ def plan_contact(
     raw = next((n for n in nodes.values() if int(n.get("num", -1)) == num), None)
     current_user = _user_message((raw or {}).get("user"))
 
-    contact = admin_pb2.SharedContact()
-    contact.CopyFrom(request.contact)
-    user = mesh_pb2.User()
-    user.CopyFrom(current_user)
-    for name in request.given:
-        setattr(user, name, getattr(request.contact.user, name))
-    user.id = node_id
-    contact.user.CopyFrom(user)
+    contact = merge_contact(request, current_user)
+    user = contact.user
 
     verified = bool((raw or {}).get("isKeyManuallyVerified"))
     if verified and not contact.manually_verified and user.public_key != current_user.public_key:
@@ -874,6 +896,26 @@ def plan_contact(
             "the gateway's direct messages meanwhile."
         )
     return contact, outcome
+
+
+def merge_contact(request: ContactRequest, current: mesh_pb2.User) -> admin_pb2.SharedContact:
+    """The contact to send: the caller's fields over the stored user, which the
+    firmware replaces as a whole."""
+    contact = admin_pb2.SharedContact()
+    contact.CopyFrom(request.contact)
+    user = mesh_pb2.User()
+    user.CopyFrom(current)
+    for name in request.given:
+        setattr(user, name, getattr(request.contact.user, name))
+    user.id = f"!{contact.node_num:08x}"
+    contact.user.CopyFrom(user)
+    return contact
+
+
+def read_stored_user(interface: MeshInterfaceLike, num: int) -> mesh_pb2.User:
+    nodes, _ = snapshot_nodes(interface)
+    raw = next((n for n in nodes.values() if int(n.get("num", -1)) == num), None)
+    return _user_message((raw or {}).get("user"))
 
 
 def _contact_view(
