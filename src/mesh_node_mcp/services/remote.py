@@ -90,6 +90,24 @@ TRUST_HINT = (
     "Add the gateway's public key (remote_admin_key_info) to the node's security.admin_key "
     "on site or over a direct connection, then call remote_node_probe."
 )
+# Refusals from a node that received the request but could not decrypt it
+# (ReliableRouter::sniffReceived): it has no public key for the gateway, or it
+# has a different one. NodeDB::updateUser keeps the first key it learned for a
+# node and drops NodeInfo carrying another, so an outdated key stays until that
+# node entry is removed.
+NODE_LACKS_KEY = "PKI_UNKNOWN_PUBKEY"
+KEY_MISMATCH = "NO_CHANNEL"
+
+NODE_LACKS_KEY_HINT = (
+    "The node does not have the gateway's public key yet. The gateway sends its NodeInfo "
+    "to the node when refused this way, so retry in a minute or two."
+)
+KEY_MISMATCH_HINT = (
+    "The node received the request but could not decrypt it: it and the gateway disagree "
+    "on a public key, and neither replaces a key it already holds. Remove the gateway from "
+    "the node's node list (on site or in the app), or the node from the gateway's, so the "
+    "current key is learned from the next NodeInfo."
+)
 UNREACHABLE_HINT = (
     "The node may be out of range or switched off; traceroute shows whether a route "
     "exists. Retry later."
@@ -859,8 +877,7 @@ def _failure(answer: RemoteAnswer, target: RemoteTarget, timeout: float) -> Tool
             hint=(
                 "Answers over several hops can take longer; one arriving within 5 minutes is "
                 "still recorded (remote_node_list). A node that never answers may be out of "
-                "range, or may not know the gateway's public key yet (it learns it from the "
-                "gateway's NodeInfo)."
+                "range, or its refusals may be lost because it uses another primary channel."
             ),
         )
     if answer.state == "rejected":
@@ -870,6 +887,18 @@ def _failure(answer: RemoteAnswer, target: RemoteTarget, timeout: float) -> Tool
                 f"remote node {target.id} does not accept admin commands from this gateway "
                 f"({reason})",
                 hint=TRUST_HINT,
+            )
+        if reason == NODE_LACKS_KEY:
+            return ToolFailure(
+                "remote_key_unknown",
+                f"remote node {target.id} does not have the gateway's public key ({reason})",
+                hint=NODE_LACKS_KEY_HINT,
+            )
+        if reason == KEY_MISMATCH:
+            return ToolFailure(
+                "remote_key_mismatch",
+                f"remote node {target.id} could not decrypt the command ({reason})",
+                hint=KEY_MISMATCH_HINT,
             )
         return ToolFailure(
             "node_rejected",
@@ -901,11 +930,16 @@ def _probe_next_step(outcome: ProbeOutcome, reason: str | None, firmware: str | 
     if outcome == "not_trusted":
         return TRUST_HINT
     if outcome == "failed":
-        return KEY_UNKNOWN_HINT if reason == "PKI_FAILED" else UNREACHABLE_HINT
+        return {
+            "PKI_FAILED": KEY_UNKNOWN_HINT,
+            NODE_LACKS_KEY: NODE_LACKS_KEY_HINT,
+            KEY_MISMATCH: KEY_MISMATCH_HINT,
+        }.get(reason or "", UNREACHABLE_HINT)
     if outcome == "no_response":
         return (
             "Wait and check remote_node_list: an answer within 5 minutes is still recorded. "
-            "A node that never answers may not know the gateway's public key yet."
+            "A node that never answers may be out of range, or its refusals may be lost "
+            "because it uses another primary channel."
         )
     if not _writable(firmware):
         return (

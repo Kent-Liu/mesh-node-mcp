@@ -185,7 +185,7 @@ def test_probe_reports_a_node_that_does_not_hold_the_gateway_key() -> None:
 
 def test_probe_ignores_the_implicit_ack_of_the_gateway() -> None:
     rm = remote_fixture()
-    rm.node.knows_gateway = False
+    rm.node.silent = True
 
     result = run(lambda: rm.service.probe("gw", REMOTE_ID, principal=None))
 
@@ -217,6 +217,41 @@ def test_probe_refuses_a_node_whose_public_key_the_gateway_lacks() -> None:
     assert info.value.code == "remote_key_unknown"
     assert rm.sent == []
     assert rm.audit()[0]["outcome"] == "rejected"
+
+
+def test_probe_tells_a_node_without_the_gateways_key_from_an_unreachable_one() -> None:
+    rm = remote_fixture()
+    rm.node.gateway_key = "missing"
+
+    result = run(lambda: rm.service.probe("gw", REMOTE_ID, principal=None))
+
+    # The node answered, so range and power are not the problem.
+    assert (result.outcome, result.error_reason) == ("failed", "PKI_UNKNOWN_PUBKEY")
+    assert result.next_step is not None and "NodeInfo" in result.next_step
+    assert "out of range" not in result.next_step
+
+
+def test_probe_reports_a_node_holding_an_outdated_key_for_the_gateway() -> None:
+    rm = remote_fixture()
+    rm.node.gateway_key = "outdated"
+
+    result = run(lambda: rm.service.probe("gw", REMOTE_ID, principal=None))
+
+    assert (result.outcome, result.error_reason) == ("failed", "NO_CHANNEL")
+    assert result.next_step is not None and "public key" in result.next_step
+    assert "out of range" not in result.next_step
+
+
+def test_remote_requests_name_the_key_problem_in_the_error_code() -> None:
+    codes = {}
+    for key in ("missing", "outdated"):
+        rm = remote_fixture()
+        rm.node.gateway_key = key  # type: ignore[assignment]
+        with pytest.raises(ToolFailure) as info:
+            run(lambda rm=rm: rm.service.get_config("gw", REMOTE_ID, "lora", principal=None))
+        codes[key] = info.value.code
+
+    assert codes == {"missing": "remote_key_unknown", "outdated": "remote_key_mismatch"}
 
 
 def test_gateway_pki_failure_is_reported_as_unknown_key() -> None:
@@ -411,7 +446,7 @@ def test_set_favorite_does_not_take_the_gateways_implicit_ack_as_acceptance() ->
     rm = remote_fixture()
     run(lambda: rm.service.probe("gw", REMOTE_ID, principal=None))
     rm.node.acknowledges_commands = True
-    rm.node.knows_gateway = False
+    rm.node.silent = True
 
     result = run(
         lambda: rm.service.set_favorite("gw", REMOTE_ID, "!0000a001", favorite=True, principal=None)
@@ -556,7 +591,7 @@ def test_remote_config_get_rejects_unknown_sections_before_sending() -> None:
 
 def test_remote_config_get_without_an_answer() -> None:
     rm = remote_fixture()
-    rm.node.knows_gateway = False
+    rm.node.silent = True
 
     with pytest.raises(ToolFailure) as info:
         run(lambda: rm.service.get_config("gw", REMOTE_ID, "lora", principal=None))

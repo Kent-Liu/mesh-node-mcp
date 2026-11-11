@@ -11,7 +11,7 @@ import json
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from google.protobuf import json_format
 from meshtastic.protobuf import (
@@ -589,8 +589,13 @@ class FakeRemoteNode:
         self.module_config = build_module_config()
         self.nodedb = set(nodedb or ())
         self.favorites: set[int] = set()
-        # False: the node has no public key for the gateway and cannot decrypt.
-        self.knows_gateway = True
+        # True: nothing comes back from the node, as when its refusal is sent on a
+        # primary channel the gateway does not share.
+        self.silent = False
+        # "missing": the node has no public key for the gateway; "outdated": it
+        # kept an older one. Either way it cannot decrypt the request and refuses
+        # it from ReliableRouter::sniffReceived (PKI_UNKNOWN_PUBKEY or NO_CHANNEL).
+        self.gateway_key: Literal["known", "missing", "outdated"] = "known"
         # False: no node acknowledges the packet and the gateway gives up.
         self.reachable = True
         # True: a neighbour of the gateway, so no relay gives an implicit ACK and
@@ -717,9 +722,14 @@ def _deliver_remote(
     if not remote.direct:
         # A neighbour was heard relaying it: an implicit ACK from the gateway itself.
         routing(own_num, "NONE")
-    if not remote.knows_gateway:
+    if remote.silent:
         if remote.direct:
             routing(own_num, "MAX_RETRANSMIT")
+        return
+    if remote.gateway_key != "known":
+        routing(
+            remote.num, "PKI_UNKNOWN_PUBKEY" if remote.gateway_key == "missing" else "NO_CHANNEL"
+        )
         return
     sender_key = bytes(iface.localNode.localConfig.security.public_key)
 

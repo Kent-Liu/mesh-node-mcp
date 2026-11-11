@@ -108,7 +108,8 @@ are not errors: the tools wait and report `waited_seconds`.
 | Code | Meaning | What to do | Retry |
 | --- | --- | --- | --- |
 | `remote_admin_unavailable` | The gateway cannot send PKI encrypted admin messages: it has no key pair, or licensed (ham) mode has turned encryption off. | See `remote_admin_key_info`. | No |
-| `remote_key_unknown` | The gateway has no public key for the remote node, so it cannot encrypt the command. | Wait until the node is heard announcing itself (NodeInfo), then retry. | Later |
+| `remote_key_unknown` | One of the two has no public key for the other: the gateway cannot encrypt the command for the node, or the node cannot decrypt it (PKI_UNKNOWN_PUBKEY). | Retry once the missing key has been learned from a NodeInfo: the node's broadcast, or the one the gateway sends the node after such a refusal. | Later |
+| `remote_key_mismatch` | The remote node received the command but could not decrypt it (NO_CHANNEL): it and the gateway disagree on a public key. Neither replaces a key it already holds for the other. | Remove the gateway from the node's node list (on site or in the app), or the node from the gateway's, so the current key is learned again. | No |
 | `remote_not_trusted` | The remote node does not accept admin commands from this gateway. | Add the gateway's public key (`remote_admin_key_info`) to the node's `security.admin_key` on site, then call `remote_node_probe`. | No |
 | `remote_unreachable` | The command did not reach the remote node, for example no route or the retries ran out. | `traceroute` shows whether a route exists; retry later. | Later |
 | `remote_no_response` | The remote node did not answer a query within the wait. An answer within five minutes is still recorded and shows in `remote_node_list`. | Check `remote_node_list` later, or retry. | Later |

@@ -250,7 +250,7 @@ MCP 2026-07-28 協定版本改為無狀態設計，對本專案有以下影響�
 
 - 授權檢查依序為：回覆類訊息直接放行；舊式 `admin` channel（`admin_channel_enabled` 關閉時回 `NOT_AUTHORIZED`）；PKI 加密且送件者公鑰在 `security.admin_key` 的三個位置之一（不符時回 `ADMIN_PUBLIC_KEY_UNAUTHORIZED`）；其餘回 `NOT_AUTHORIZED`。get 請求同樣要通過授權，因此 `get_device_metadata_request` 可用來確認信任狀態。
 - 除了 get 請求，遠端的每個指令都要帶 session passkey，否則回 `ADMIN_BAD_SESSION_KEY`。passkey 為 8 位元組，從節點產生時起 300 秒內有效；收到 get 請求時若已產生超過 150 秒則換新，並附在 get 的回覆中。因此回覆中拿到的 passkey，從送出請求起算至少還有 150 秒可用。
-- 用戶端要求 PKI 加密而閘道節點的 NodeDB 沒有目標節點的 32 位元組公鑰（或閘道節點為 licensed 模式）時，閘道節點自己回 `PKI_FAILED`。目標節點不認得閘道節點的公鑰時解不開封包，直接丟棄，不回任何錯誤。
+- 用戶端要求 PKI 加密而閘道節點的 NodeDB 沒有目標節點的 32 位元組公鑰（或閘道節點為 licensed 模式）時，閘道節點自己回 `PKI_FAILED`。目標節點解不開封包時（`ReliableRouter::sniffReceived`，2.7.15 與 2.7.26 相同），沒有閘道節點的公鑰回 `PKI_UNKNOWN_PUBKEY`，存著不同的公鑰回 `NO_CHANNEL`。韌體只保留第一次學到的公鑰，帶著不同公鑰的 NodeInfo 會被丟棄（`NodeDB::updateUser`），所以舊公鑰會一直留著，直到那筆節點紀錄被移除。閘道節點收到 `PKI_UNKNOWN_PUBKEY` 時會主動把自己的 NodeInfo 送給對方。
 - 對 PKI 請求的回覆同樣以 PKI 加密，因此設定區段中的秘密在空中傳輸時受保護。
 - 成功執行的指令不會有任何回覆：`AdminModule` 最後產生的無錯誤回覆因請求為 PKI 而被標成 PKI，但 `Router::perhapsEncode` 不以 PKI 加密 routing 封包，遇到要求 PKI 的 routing 封包回 `PKI_FAILED` 並丟棄；傳送層 ACK 則因已有模組回覆而略過（`AdminModule` 的註冊順序在 `RoutingModule` 之前）。授權與 passkey 檢查的錯誤在提早返回的分支送出，未標 PKI，會正常送回；`BAD_REQUEST` 這類在指令處理中產生的錯誤則同樣被丟棄。目標節點不回 ACK，閘道節點若沒聽到鄰居轉發，會重傳到放棄並回報 `MAX_RETRANSMIT`，但指令可能已執行。
 - 通過 PKI 授權後，目標節點會把管理端節點設為最愛（角色為 `CLIENT_BASE` 時除外）。
@@ -263,7 +263,7 @@ MCP 2026-07-28 協定版本改為無狀態設計，對本專案有以下影響�
 
 - 封包以 `pki_encrypted`、channel 0 送往目標節點，要求 ACK 與回應，只送一次（韌體負責重傳）；get 請求等待 `remote_admin.reply_timeout_seconds`（預設 90 秒），指令只等可能的拒絕，等待 `remote_admin.command_wait_seconds`（預設 30 秒）。
 - 送出前在閘道節點上檢查：目標不是閘道節點本身、閘道節點有私鑰且不是 licensed 模式、NodeDB 有目標節點的公鑰。缺少公鑰時不發送，直接回報 `remote_key_unknown`。
-- 回覆依來源判斷：目標節點的 routing 錯誤為節點拒絕，`ADMIN_PUBLIC_KEY_UNAUTHORIZED`、`NOT_AUTHORIZED` 轉為 `remote_not_trusted`；其他節點（通常是閘道節點自己）的 routing 錯誤表示送不到或無法加密，`PKI_FAILED` 轉為 `remote_key_unknown`，其餘轉為 `remote_unreachable`；閘道節點自己回的無錯誤 routing 只是 implicit ACK，不代表目標收到。
+- 回覆依來源判斷：目標節點的 routing 錯誤為節點拒絕，`ADMIN_PUBLIC_KEY_UNAUTHORIZED`、`NOT_AUTHORIZED` 轉為 `remote_not_trusted`，`PKI_UNKNOWN_PUBKEY` 轉為 `remote_key_unknown`，`NO_CHANNEL` 轉為 `remote_key_mismatch`；其他節點（通常是閘道節點自己）的 routing 錯誤表示送不到或無法加密，`PKI_FAILED` 轉為 `remote_key_unknown`，其餘轉為 `remote_unreachable`；閘道節點自己回的無錯誤 routing 只是 implicit ACK，不代表目標收到。
 - passkey 由服務自行快取並記錄請求送出時間，120 秒內重複使用，超過就以 `get_device_metadata_request` 重新取得，同時更新韌體版本（F-29）。寫入收到 `ADMIN_BAD_SESSION_KEY` 時重新取得一次再送。
 - 寫入前要求目標韌體版本已知且不低於 2.7.15；版本取自最近一次裝置資訊，passkey 仍有效但沒有版本時也會重新查詢。
 - 每個送出的封包各自取得一次 mesh 速率限制額度；閘道節點唯讀時拒絕。查詢工具不寫入節點，但會在 mesh 上發送，因此風險等級為 `write`，並寫入稽核紀錄。

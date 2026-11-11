@@ -104,7 +104,8 @@ code = match.group(1) if match else None
 | 錯誤碼 | 意義 | 處理方式 | 重試 |
 | --- | --- | --- | --- |
 | `remote_admin_unavailable` | 閘道節點無法送出 PKI 加密的 admin 訊息：沒有金鑰對，或 licensed（業餘無線電）模式關閉了加密。 | 參考 `remote_admin_key_info`。 | 否 |
-| `remote_key_unknown` | 閘道節點沒有遠端節點的公鑰，無法加密指令。 | 等節點廣播自己（NodeInfo）被聽到後再重試。 | 稍後 |
+| `remote_key_unknown` | 其中一方沒有對方的公鑰：閘道節點無法為遠端節點加密指令，或遠端節點無法解密（PKI_UNKNOWN_PUBKEY）。 | 等缺少的公鑰從 NodeInfo 學到後再重試：可能是節點自己的廣播，或閘道節點在被這樣拒絕後主動送給節點的那一筆。 | 稍後 |
+| `remote_key_mismatch` | 遠端節點收到了指令但解不開（NO_CHANNEL）：它和閘道節點手上的公鑰對不起來，而雙方都不會取代已經存著的對方公鑰。 | 在節點的節點清單移除閘道節點（到現場或用 App），或在閘道節點這邊移除該節點，讓雙方重新學到目前的公鑰。 | 否 |
 | `remote_not_trusted` | 遠端節點不接受這個閘道節點的 admin 指令。 | 到現場把閘道節點的公鑰（`remote_admin_key_info`）加入節點的 `security.admin_key`，再呼叫 `remote_node_probe`。 | 否 |
 | `remote_unreachable` | 指令沒有送達遠端節點，例如沒有路由或重送次數用完。 | `traceroute` 可看出有沒有路由；稍後重試。 | 稍後 |
 | `remote_no_response` | 遠端節點在等待時間內沒有回應查詢。五分鐘內到達的回應仍會記錄，可在 `remote_node_list` 看到。 | 稍後查看 `remote_node_list`，或重試。 | 稍後 |

@@ -13,8 +13,10 @@ key is one of its admin keys. Rules from AdminModule and Router in firmware
   more than 150 seconds later, so a passkey in an answer stays valid for at
   least 150 seconds after the request was sent.
 - When the gateway has no public key for the destination, or is in licensed
-  mode, the gateway itself answers PKI_FAILED. A remote node that does not know
-  the gateway's public key cannot decrypt the packet and drops it silently.
+  mode, the gateway itself answers PKI_FAILED. A remote node that cannot decrypt
+  the packet refuses it with PKI_UNKNOWN_PUBKEY when it has no public key for
+  the gateway and NO_CHANNEL when it holds a different one (ReliableRouter in
+  firmware 2.7.15 and 2.7.26).
 - A command the node carries out is never acknowledged. AdminModule marks its
   closing NONE reply for PKI because the request was, Router::perhapsEncode
   refuses to PKI-encrypt routing packets and drops it with PKI_FAILED, and
