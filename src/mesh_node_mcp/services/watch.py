@@ -175,8 +175,8 @@ def sample_from_packet(
     """Build a sample from a received packet, or None when it carries nothing.
 
     The time is when this service received the packet, not the packet's rxTime,
-    for the same reason as messages: rxTime comes from the sending node's clock,
-    which is often seconds off or never set.
+    for the same reason as messages: rxTime is stamped by the gateway node's
+    clock, which is unset when the node has no time source.
     """
     decoded = packet.get("decoded") or {}
     contents = decoded.get(_DECODED_KEY[kind])

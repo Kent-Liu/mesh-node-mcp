@@ -159,8 +159,9 @@ def incoming_record(
     """Build a record for a received text packet.
 
     The time is when this service received the packet, not the packet's rxTime:
-    rxTime comes from the node's clock, which is often seconds off or unset, and
-    mixing it with the service clock used for sent messages breaks ordering.
+    rxTime is stamped by the gateway node's clock, which is unset when the node
+    has no time source, and mixing it with the service clock used for sent
+    messages breaks ordering.
     """
     decoded = packet.get("decoded") or {}
     text = decoded.get("text")
