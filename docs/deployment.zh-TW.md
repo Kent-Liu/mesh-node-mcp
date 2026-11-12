@@ -145,8 +145,8 @@ WSL 發行版內執行 Docker Engine，之後比照 Linux 設定。
 
 每個請求都要經 mesh 往返。多跳時回覆常要 30 秒以上，因此工具對每個請求最多等待
 `remote_admin.reply_timeout_seconds`（預設 90 秒）。MCP client 的工具逾時請設得比
-這個時間再加上下面的指令等待時間更長。服務不會重送，由韌體自行重傳；逾時後五分鐘內
-到達的回覆，仍會記錄在 `remote_node_list` 與影子清單。
+這個時間再加上下面的指令等待時間更長。服務只對寫入前的讀取重送一次，其餘由韌體自行
+重傳；逾時後五分鐘內到達的回覆，仍會記錄在 `remote_node_list` 與影子清單。
 
 遠端節點成功執行指令（例如變更最愛）後不會回覆，韌體只回覆拒絕。因此
 `remote_node_set_favorite`、`remote_node_remove`、`remote_node_add`、`remote_node_set_time` 等待 `remote_admin.command_wait_seconds`（預設 30 秒）
@@ -157,8 +157,9 @@ session passkey，一個指令可能需要兩個請求。
 
 遠端設定的寫入（`remote_config_set`，以及 owner、固定座標、channel、金鑰、重新開機
 等工具）會先讀取目前值，因為韌體每次寫入都以整個區段取代，寫入後再讀回確認。所以
-一次呼叫可能包含讀取、passkey 請求、指令等待與讀回，預設值下約 210 秒，MCP client
-的工具逾時請設得比這更長。會讓節點重新開機的變更在送出指令後就回傳，之後由背景
+一次呼叫可能包含讀取、passkey 請求、指令等待與讀回。寫入前的讀取沒有回覆時會重送
+一次，因為多跳時封包遺失很常見，所以預設值下一次呼叫最長約 390 秒，MCP client 的
+工具逾時請設得比這更長。會讓節點重新開機的變更在送出指令後就回傳，之後由背景
 讀回工作確認，可用 `probe_status` 查看。`remote_channel_list` 每個 channel 各要一個
 請求，讀到第一個未使用的位置為止，中間會等速率限制，所以花的時間更長。
 `remote_channel_add` 會沿用 10 分鐘內讀過的 channel 清單，只重讀要寫入的那一格，

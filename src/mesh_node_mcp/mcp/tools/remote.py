@@ -31,7 +31,8 @@ Remote nodes are reached over LoRa: the gateway sends a PKI encrypted admin
 message, and the node only accepts it when the gateway's public key is one of
 its admin keys (remote_admin_key_info explains the setup). Answers over several
 hops often take 30 seconds or more; the service waits up to the configured
-reply timeout (90 seconds by default) per request and never resends."""
+reply timeout (90 seconds by default) per request. Only the reads that prepare
+a write are sent once more when nothing comes back."""
 
 TRANSMIT_RISK = """\
 Risk: write. Transmits on the mesh and uses shared airtime; rate limited per

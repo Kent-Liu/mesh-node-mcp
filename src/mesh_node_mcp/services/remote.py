@@ -93,6 +93,11 @@ LATE_ANSWER_SECONDS = REPLY_RETENTION_SECONDS
 LATE_BUFFER = 64
 
 UNTRUSTED_REASONS = frozenset({"ADMIN_PUBLIC_KEY_UNAUTHORIZED", "NOT_AUTHORIZED"})
+# Reads that prepare a write are sent once more when nothing came back or the
+# gateway could not deliver them: over several hops one lost packet is common,
+# and the Meshtastic app's users simply try again. A refusal or a key problem
+# would only repeat.
+PRE_WRITE_ATTEMPTS = 2
 # Refusals the firmware gives only after the sender passed the admin key check.
 AUTHORIZED_REFUSALS = frozenset({"ADMIN_BAD_SESSION_KEY", "BAD_REQUEST"})
 
@@ -963,17 +968,23 @@ class RemoteService:
         )
         became_trusted = False
         if not self._sender.has_session(target) or record is None or record.firmware is None:
-            answer = await self._sender.request(
-                target,
-                admin_pb2.AdminMessage(get_device_metadata_request=True),
-                answer=_METADATA,
-                wait_for_airtime=wait_for_airtime,
-            )
-            record, became_trusted = await self._record_contact(target, answer, probe=True)
-            if answer.state == "no_response":
-                self._watch(_Late("probe", target, answer.packet_id, answer.sent_at, _METADATA))
-            if answer.state != "answered":
-                raise _failure(answer, target, self._sender.reply_timeout_seconds)
+            attempt = 1
+            while True:
+                answer = await self._sender.request(
+                    target,
+                    admin_pb2.AdminMessage(get_device_metadata_request=True),
+                    answer=_METADATA,
+                    wait_for_airtime=wait_for_airtime or attempt > 1,
+                )
+                record, trusted_now = await self._record_contact(target, answer, probe=True)
+                became_trusted |= trusted_now
+                if answer.state == "no_response":
+                    self._watch(_Late("probe", target, answer.packet_id, answer.sent_at, _METADATA))
+                if answer.state == "answered":
+                    break
+                if attempt == PRE_WRITE_ATTEMPTS or not _lost(answer):
+                    raise _failure(answer, target, self._sender.reply_timeout_seconds)
+                attempt += 1
         if not is_supported(parse_firmware_version(record.firmware)):
             raise ToolFailure(
                 "remote_firmware_unsupported",
@@ -1081,24 +1092,37 @@ class RemoteService:
         request: admin_pb2.AdminMessage,
         *,
         wait_for_airtime: bool = False,
+        before_write: bool = False,
     ) -> tuple[admin_pb2.AdminMessage, list[str]]:
         """Send one get request; return the answer and warnings, or raise why there is none.
 
         The answer field is the request's oneof field with _request replaced by
         _response. An answer arriving after the wait still updates the list of
-        manageable nodes. Nothing is audited here.
+        manageable nodes. Nothing is audited here. before_write marks a read
+        that plans a write: it is sent again once when lost (PRE_WRITE_ATTEMPTS).
         """
         variant = request.WhichOneof("payload_variant") or ""
         answer_field = variant.removesuffix("_request") + "_response"
-        answer = await self._sender.request(
-            target, request, answer=answer_field, wait_for_airtime=wait_for_airtime
-        )
-        record, became_trusted = await self._record_contact(target, answer)
-        if answer.state == "no_response":
-            self._watch(_Late("contact", target, answer.packet_id, answer.sent_at, answer_field))
-        if answer.state != "answered" or answer.message is None:
-            raise _failure(answer, target, self._sender.reply_timeout_seconds)
-        return answer.message, _contact_warnings(record, became_trusted)
+        attempts = PRE_WRITE_ATTEMPTS if before_write else 1
+        attempt = 1
+        while True:
+            answer = await self._sender.request(
+                target,
+                request,
+                answer=answer_field,
+                # A second try follows a request already sent in this call.
+                wait_for_airtime=wait_for_airtime or attempt > 1,
+            )
+            record, became_trusted = await self._record_contact(target, answer)
+            if answer.state == "no_response":
+                self._watch(
+                    _Late("contact", target, answer.packet_id, answer.sent_at, answer_field)
+                )
+            if answer.state == "answered" and answer.message is not None:
+                return answer.message, _contact_warnings(record, became_trusted)
+            if attempt == attempts or not _lost(answer):
+                raise _failure(answer, target, self._sender.reply_timeout_seconds)
+            attempt += 1
 
     async def record_read(
         self,
@@ -1272,6 +1296,13 @@ def config_request(section: str) -> tuple[admin_pb2.AdminMessage, str, str]:
         f"unknown config section: {section}",
         hint="Valid sections: " + ", ".join((*CONFIG_TYPES, *MODULE_TYPES)),
     )
+
+
+def _lost(answer: RemoteAnswer) -> bool:
+    """Whether the request or its answer was lost on the way, rather than refused."""
+    if answer.state == "no_response":
+        return True
+    return answer.state == "failed" and answer.error_reason != "PKI_FAILED"
 
 
 def _failure(answer: RemoteAnswer, target: RemoteTarget, timeout: float) -> ToolFailure:

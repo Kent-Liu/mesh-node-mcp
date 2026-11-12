@@ -658,6 +658,8 @@ class FakeRemoteNode:
         # True: nothing comes back from the node, as when its refusal is sent on a
         # primary channel the gateway does not share.
         self.silent = False
+        # Admin messages whose answer is lost on the way back, counted down.
+        self.lost_answers = 0
         # "missing": the node has no public key for the gateway; "outdated": it
         # kept an older one. Either way it cannot decrypt the request and refuses
         # it from ReliableRouter::sniffReceived (PKI_UNKNOWN_PUBKEY or NO_CHANNEL).
@@ -883,6 +885,10 @@ def _deliver_remote(
         )
         return
     sender_key = bytes(iface.localNode.localConfig.security.public_key)
+    if remote.lost_answers:
+        remote.lost_answers -= 1
+        remote.handle(call["data"], sender_key, own_num)
+        return
 
     def deliver() -> None:
         reason, response = remote.handle(call["data"], sender_key, own_num)

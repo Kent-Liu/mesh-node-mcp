@@ -733,6 +733,94 @@ def test_channel_delete_stopped_halfway_reports_what_was_written() -> None:
     assert [c.settings.name for c in s.node.channels[1:4]] == ["Ops", "Ops", "Field"]
 
 
+# --- reads before a write ------------------------------------------------------
+
+
+def test_a_lost_answer_to_a_planning_read_is_asked_for_again() -> None:
+    s = setup()
+    s.node.lost_answers = 1
+
+    result = run(
+        lambda: s.service.set_config("gw", REMOTE_ID, "lora", {"hop_limit": 4}, principal=None)
+    )
+
+    assert result.status == "applied"
+    assert s.variants() == [
+        "get_config_request",
+        "get_config_request",
+        "get_device_metadata_request",
+        "set_config",
+        "get_config_request",
+    ]
+
+
+def test_a_planning_read_lost_twice_writes_nothing() -> None:
+    s = setup()
+    s.node.lost_answers = 2
+
+    with pytest.raises(ToolFailure) as failed:
+        run(lambda: s.service.set_config("gw", REMOTE_ID, "lora", {"hop_limit": 4}, principal=None))
+
+    assert failed.value.code == "remote_no_response"
+    assert s.variants() == ["get_config_request", "get_config_request"]
+
+
+def test_a_lost_answer_to_the_session_request_is_asked_for_again() -> None:
+    s = setup()
+    s.node.lost_answers = 1
+
+    preview = run(
+        lambda: s.service.reboot(
+            "gw", REMOTE_ID, delay_seconds=0, principal=None, confirmation_code=None
+        )
+    )
+    with_jobs(
+        s,
+        lambda: s.service.reboot(
+            "gw",
+            REMOTE_ID,
+            delay_seconds=0,
+            principal=None,
+            confirmation_code=preview.confirmation_code,
+        ),
+    )
+
+    assert s.node.reboots == [0]
+    assert s.variants()[:3] == [
+        "get_device_metadata_request",
+        "get_device_metadata_request",
+        "reboot_seconds",
+    ]
+
+
+def test_channel_list_alone_is_not_asked_for_again() -> None:
+    s = setup()
+    s.node.lost_answers = 1
+
+    with pytest.raises(ToolFailure) as failed:
+        run(lambda: s.service.list_channels("gw", REMOTE_ID, index=None, principal=None))
+
+    assert failed.value.code == "remote_no_response"
+    assert channel_reads(s) == 1
+
+
+def test_a_lost_channel_read_before_an_add_is_asked_for_again() -> None:
+    from mesh_node_mcp.services.channel_admin import ChannelSettingsInput
+
+    s = setup()
+    s.node.lost_answers = 1
+
+    result = run(
+        lambda: s.service.add_channel(
+            "gw", REMOTE_ID, ChannelSettingsInput(name="Ops", psk="random"), principal=None
+        )
+    )
+
+    assert result.status == "applied"
+    # Slot 0 twice, slots 1 and 2, then the read-back of slot 2.
+    assert channel_reads(s) == 5
+
+
 # --- keys and reboot -----------------------------------------------------------
 
 

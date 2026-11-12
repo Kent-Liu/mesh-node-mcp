@@ -265,10 +265,11 @@ MCP 2026-07-28 協定版本改為無狀態設計，對本專案有以下影響�
 
 服務的做法（`services/remote_admin.py`、`services/remote.py`）：
 
-- 封包以 `pki_encrypted`、channel 0 送往目標節點，要求 ACK 與回應，只送一次（韌體負責重傳）；get 請求等待 `remote_admin.reply_timeout_seconds`（預設 90 秒），指令只等可能的拒絕，等待 `remote_admin.command_wait_seconds`（預設 30 秒）。
+- 封包以 `pki_encrypted`、channel 0 送往目標節點，要求 ACK 與回應，只送一次（韌體負責重傳；寫入前的讀取例外，見下）；get 請求等待 `remote_admin.reply_timeout_seconds`（預設 90 秒），指令只等可能的拒絕，等待 `remote_admin.command_wait_seconds`（預設 30 秒）。
 - 送出前在閘道節點上檢查：目標不是閘道節點本身、閘道節點有私鑰且不是 licensed 模式、NodeDB 有目標節點的公鑰。缺少公鑰時不發送，直接回報 `remote_key_unknown`。
 - 回覆依來源判斷：目標節點的 routing 錯誤為節點拒絕，`ADMIN_PUBLIC_KEY_UNAUTHORIZED`、`NOT_AUTHORIZED` 轉為 `remote_not_trusted`，`PKI_UNKNOWN_PUBKEY` 轉為 `remote_key_unknown`，`NO_CHANNEL` 轉為 `remote_key_mismatch`；其他節點（通常是閘道節點自己）的 routing 錯誤表示送不到或無法加密，`PKI_FAILED` 轉為 `remote_key_unknown`，其餘轉為 `remote_unreachable`；閘道節點自己回的無錯誤 routing 只是 implicit ACK，不代表目標收到。
 - passkey 由服務自行快取並記錄請求送出時間，120 秒內重複使用，超過就以 `get_device_metadata_request` 重新取得，同時更新韌體版本（F-29）。寫入收到 `ADMIN_BAD_SESSION_KEY` 時重新取得一次再送。
+- 寫入前的讀取（取得 passkey 的請求，以及遠端設定寫入前讀取目前值的 get 請求，5-11）沒有回覆或閘道節點送不到（`MAX_RETRANSMIT` 等）時重送一次，第二次也遇到速率限制時改為等待；目標節點的拒絕、`PKI_FAILED` 不重送。多跳時單一封包遺失很常見，官方 app 的使用者也是再按一次。純讀取的工具（`remote_config_get`、`remote_node_get_owner`、`remote_channel_list`、`remote_node_probe`）與寫入後的讀回不重送：前者由呼叫端決定是否再試，讀回不影響寫入本身，背景讀回另有 3 次嘗試。
 - 寫入前要求目標韌體版本已知且不低於 2.7.15；版本取自最近一次裝置資訊，passkey 仍有效但沒有版本時也會重新查詢。
 - 每個送出的封包各自取得一次 mesh 速率限制額度；閘道節點唯讀時拒絕。查詢工具不寫入節點，但會在 mesh 上發送，因此風險等級為 `write`，並寫入稽核紀錄。
 - 指令等待時間內沒有拒絕，即視為已送出，影子清單記為「未確認」；指令收到閘道節點的 `MAX_RETRANSMIT` 時同樣記為「未確認」並提醒，不當成送不到，且這兩種情況都不記為最後錯誤。`PKI_FAILED` 等閘道節點未送出的錯誤仍是失敗。
@@ -340,7 +341,7 @@ MCP 2026-07-28 協定版本改為無狀態設計，對本專案有以下影響�
 - 讀回工作存於 `probe_jobs`（`operation` 為 `remote_readback`），新增欄位保存要讀的區段與預期值（資料庫 V12）；秘密欄位只保存 SHA-256 雜湊供比對，不保存原值。`probe_start` 不接受這種工作，`probe_cancel` 可以取消。讀回工作不佔用閘道節點「同時一個批次工作」的名額。節點收到答覆或錯誤是拒絕（`remote_not_trusted`、`node_rejected`）時停止，否則讀滿 3 次。服務重新啟動時與其他工作一樣標為 `interrupted`。
 - 預估會重新開機的寫入送出後，服務丟棄該節點的 session passkey，下一個指令重新取得。
 - 只比對這次變更的欄位（channel 則是整個 channel，因為 `set_channel` 以整個 channel 取代）；沒變更的欄位節點自行調整不算不一致。
-- 單次呼叫最長約為讀取（`reply_timeout_seconds`）、指令等待、讀回（`reply_timeout_seconds`）之和，預設約 210 秒；部署文件提醒 MCP client 的工具逾時。
+- 單次呼叫最長約為讀取與 passkey 請求（各最多兩次 `reply_timeout_seconds`）、指令等待、讀回（`reply_timeout_seconds`）之和，預設約 390 秒；回覆都正常時約為讀取、指令等待、讀回之和。部署文件提醒 MCP client 的工具逾時。
 
 防護（遠端設錯通常要到現場修復）：
 

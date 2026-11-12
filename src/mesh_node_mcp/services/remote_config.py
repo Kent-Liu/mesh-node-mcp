@@ -302,7 +302,7 @@ class RemoteConfigService:
             check_section(section, values)
             target = await self._remote.sender.resolve(gateway, node)
             request, answer_field, prefix = config_request(section)
-            answer, warnings = await self._remote.read(target, request)
+            answer, warnings = await self._remote.read(target, request, before_write=True)
             container = getattr(answer, answer_field)
             if not container.HasField(section):
                 raise ToolFailure(
@@ -460,7 +460,7 @@ class RemoteConfigService:
             requested = check_owner(arguments)
             target = await self._remote.sender.resolve(gateway, node)
             request = admin_pb2.AdminMessage(get_owner_request=True)
-            answer, warnings = await self._remote.read(target, request)
+            answer, warnings = await self._remote.read(target, request, before_write=True)
             user = answer.get_owner_response
             current = owner_view(user)
             changes = [
@@ -575,7 +575,7 @@ class RemoteConfigService:
         async def plan() -> OperationPlan:
             target = await self._remote.sender.resolve(gateway, node)
             request, answer_field, _ = config_request("position")
-            answer, warnings = await self._remote.read(target, request)
+            answer, warnings = await self._remote.read(target, request, before_write=True)
             current = bool(getattr(answer, answer_field).position.fixed_position)
             changes = []
             if current != fixed:
@@ -705,7 +705,9 @@ class RemoteConfigService:
             read_at = self._clock()
             for position, number in enumerate(indexes):
                 try:
-                    channel, read_warnings = await self._read_channel(target, number)
+                    channel, read_warnings = await self._read_channel(
+                        target, number, before_write=False
+                    )
                 except ToolFailure as failure:
                     if not read:
                         raise
@@ -938,7 +940,7 @@ class RemoteConfigService:
         async def plan() -> OperationPlan:
             target = await self._remote.sender.resolve(gateway, node)
             request, answer_field, _ = config_request("security")
-            answer, warnings = await self._remote.read(target, request)
+            answer, warnings = await self._remote.read(target, request, before_write=True)
             security = getattr(answer, answer_field).security
             updated = config_pb2.Config.SecurityConfig()
             updated.CopyFrom(security)
@@ -1169,11 +1171,14 @@ class RemoteConfigService:
         )
 
     async def _read_channel(
-        self, target: RemoteTarget, index: int
+        self, target: RemoteTarget, index: int, *, before_write: bool = True
     ) -> tuple[channel_pb2.Channel, list[str]]:
         # The request carries index + 1, because 0 would read as not set.
         answer, warnings = await self._remote.read(
-            target, admin_pb2.AdminMessage(get_channel_request=index + 1), wait_for_airtime=True
+            target,
+            admin_pb2.AdminMessage(get_channel_request=index + 1),
+            wait_for_airtime=True,
+            before_write=before_write,
         )
         channel = channel_pb2.Channel()
         channel.CopyFrom(answer.get_channel_response)

@@ -163,7 +163,8 @@ Each request travels over the mesh and back. Over several hops an answer often
 takes 30 seconds or more, so the tools wait up to
 `remote_admin.reply_timeout_seconds` (90 by default) for each request. Set the
 MCP client's tool timeout above that plus the command wait below. The service
-never resends; the firmware retries on its own, and an answer arriving within
+resends only the reads that prepare a write, once; otherwise the firmware
+retries on its own, and an answer arriving within
 five minutes of a timeout is still recorded in `remote_node_list` and the
 shadow list.
 
@@ -181,8 +182,9 @@ Remote configuration writes (`remote_config_set`, the owner, position, channel,
 key and reboot tools) read the current values first, because the firmware
 replaces a whole section with each write, and read them back afterwards. One
 call can therefore take a read, a passkey request, the command wait and a
-read-back: about 210 seconds at the defaults, so set the MCP client's tool
-timeout above that. When the change restarts the node, the call returns after
+read-back. A read before a write that gets no answer is sent once more, as
+packets are often lost over several hops, so the longest call is about 390
+seconds at the defaults; set the MCP client's tool timeout above that. When the change restarts the node, the call returns after
 the command and a background read-back job follows; `probe_status` shows it.
 `remote_channel_list` reads the channels one request each, up to the first
 unused slot, and waits out the rate limit between them, so it takes longer
