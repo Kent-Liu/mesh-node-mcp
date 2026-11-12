@@ -203,6 +203,7 @@ MCP 2026-07-28 協定版本改為無狀態設計，對本專案有以下影響�
 | Channel | 既有 channel 的名稱或金鑰變更（節點以名稱與金鑰的雜湊辨識 channel）、刪除 channel、以 replace 模式匯入 channel URL 或匯入時變更 radio 設定 |
 | NodeDB | `node_add` 取代閘道節點已保存的不同公鑰 |
 | 裝置動作 | reboot、shutdown、factory reset、NodeDB reset，一律需確認 |
+| 遠端節點 | 見 5-11：LoRa、睡眠與省電、管理權限、primary channel、重新開機與金鑰，另有一律拒絕的寫入 |
 
 連線類欄位設錯時節點會脫離本服務，通常需要現場處理，因此依閘道節點的連線方式列為高風險。
 
@@ -293,6 +294,65 @@ MCP 2026-07-28 協定版本改為無狀態設計，對本專案有以下影響�
 - 取代閘道節點已保存的不同公鑰需確認（`dangerous`），其餘為 `write`：韌體只保留第一次學到的公鑰，錯的公鑰會一直留到該筆紀錄被刪除，期間對方解不開閘道節點送的加密 DM。
 - 成功後依同樣規則更新 SDK 副本，新節點同時加入 `nodes` 與 `nodesByNum`。
 
+### 5-11 遠端設定（F-37）
+
+遠端節點的設定寫入與讀取沿用 5-9 的送出流程（PKI、passkey、韌體 2.7.15 以上才可寫入、拒絕判斷、晚到回覆、速率限制），以獨立的 `remote_*` 工具提供。
+
+韌體行為（`AdminModule`，2.7.26 原始碼）：
+
+- `set_config`、`set_module_config` 以訊息中的整個區段取代節點的設定，沒有逐欄位寫入；官方 CLI 也是先讀取再整段寫回。
+- 重新開機：寫入後節點在 5 秒後重新開機（`saveChanges` 的預設），以下情況除外。device 區段的 `role`、`rebroadcast_mode`、`button_gpio`、`buzzer_gpio` 都沒變；power 區段的 `is_power_saving`、`ls_secs`、`min_wake_secs`、`sds_secs`、`wait_bluetooth_secs`、`on_battery_shutdown_after_secs`、`device_battery_ina_address` 都沒變；display 區段的 `screen_on_secs`、`flip_screen`、`oled`、`displaymode` 都沒變；lora 區段的 `use_preset`、`region`、`modem_preset`、`bandwidth`、`spread_factor`、`coding_rate`、`tx_power`、`frequency_offset`、`override_frequency`、`channel_num`、`sx126x_rx_boosted_gain` 都沒變；security 區段的 `serial_enabled`、`debug_log_api_enabled` 都沒變。position、network、bluetooth 區段一律重新開機。module config 除 `statusmessage` 外一律重新開機。`set_owner` 有變更時重新開機；`set_channel`、固定座標、忽略清單、校時不重新開機。
+- security 區段：私鑰不是 32 位元組時節點產生新的金鑰對（licensed 模式或 region 未設定時除外）；`admin_key` 整組以訊息中的值取代；開啟 `is_managed` 而沒有任何 admin key 時韌體自動關閉並警告。
+- `set_owner` 每次以訊息中的 `is_licensed` 覆寫。licensed 模式關閉加密，節點從此無法接受 PKI 遠端管理。
+- `set_ignored_node` 清除該節點的公鑰、位置與 metrics，只在 NodeDB 有該節點時生效。
+- mqtt、serial module 的值不合法時韌體回 `BAD_REQUEST`，但遠端指令處理中產生的錯誤不會送回（5-9），只能由讀回發現。
+- `get_owner_request`、`get_channel_request`（index 1～8）可遠端讀取，回覆以 PKI 加密，並附新的 passkey。
+
+工具（遠端請求都在 mesh 上發送，因此讀取也是 `write`）：
+
+| 工具 | 風險 | 指令 | 讀回 |
+|---|---|---|---|
+| `remote_config_set` | `dangerous`（依欄位，見下） | `set_config`、`set_module_config`，一次一個區段 | 讀回該區段 |
+| `remote_node_get_owner` | `write` | `get_owner_request` | — |
+| `remote_node_set_owner` | `write` | `set_owner` | `get_owner_request` |
+| `remote_position_set_fixed`、`remote_position_clear_fixed` | `write` | `set_fixed_position`、`remove_fixed_position` | position 區段的 `fixed_position` |
+| `remote_node_set_ignored` | `write` | `set_ignored_node`、`remove_ignored_node` | 無法讀回（同最愛） |
+| `remote_channel_list` | `write` | `get_channel_request` | — |
+| `remote_channel_add`、`remote_channel_set` | `dangerous`（依欄位） | `set_channel` | 讀回該 channel |
+| `remote_channel_delete` | `dangerous` | `set_channel`（`DISABLED`） | 讀回該 channel |
+| `remote_security_regenerate_keys` | `dangerous` | `set_config`（security，私鑰為空） | 見下 |
+| `remote_device_reboot` | `dangerous` | `reboot_seconds` | 回來後的裝置資訊 |
+
+共同流程：
+
+- 讀取、合併、寫入：寫入前以 get 請求讀取目前值（`remote_config_get` 的流程，但服務內部保留未遮蔽的值），以此為底合併指定的欄位並計算差異，沒有變更時回 `no_change`、不發送。get 的回覆附有新的 passkey，所以讀取同時取得寫入所需的 passkey。預覽中的秘密欄位遮蔽。需確認的變更在帶確認碼的第二次呼叫時重新讀取，節點的值在兩次呼叫之間改變時確認碼不符，與本機相同。
+- security 區段寫入一律帶回讀到的私鑰，否則節點會產生新的金鑰對；私鑰只存在服務的記憶體中，不進結果、預覽、稽核與資料庫。
+- 每個指令單獨送出，不使用編輯交易（5-9）。channel 刪除只把該位置設為 `DISABLED`，後面的 channel 不前移，避免多個指令中途失敗時留下一半的變更；與本機 `channel_delete` 不同，結果中註明。
+- 讀回確認：依上述韌體規則預估這次寫入是否使節點重新開機，結果以 `expect_restart` 標示。不重新開機的寫入在指令等待（`command_wait_seconds`）後立即以 get 請求讀回並逐欄比對，結果的 `verified` 為是否一致（讀不到時為 null）並列出不一致的欄位。會重新開機的寫入不在呼叫中等待，結果附上 `readback_job_id`：背景工作在送出後 60 秒開始讀回，最多 3 次、間隔 30 秒，結果寫入 `probes`，以 `probe_status` 查詢。
+- 讀回工作存於 `probe_jobs`（`operation` 為 `remote_readback`），新增欄位保存要讀的區段與預期值（資料庫 V12）；秘密欄位只保存 SHA-256 雜湊供比對，不保存原值。`probe_start` 不接受這種工作，`probe_cancel` 可以取消。服務重新啟動時與其他工作一樣標為 `interrupted`。
+- 單次呼叫最長約為讀取（`reply_timeout_seconds`）、指令等待、讀回（`reply_timeout_seconds`）之和，預設約 210 秒；部署文件提醒 MCP client 的工具逾時。
+
+防護（遠端設錯通常要到現場修復）：
+
+- 一律拒絕：
+  - 改變 owner 的 `is_licensed`：`remote_node_set_owner` 一律送出讀到的值。
+  - 經 `remote_config_set` 改私鑰或公鑰；金鑰只能透過 `remote_security_regenerate_keys` 變更。
+  - 寫入後的 `admin_key` 不含管理端閘道節點的公鑰：節點從此不接受這個閘道節點的管理。
+  - 把管理端閘道節點或目標節點自己加入忽略清單：忽略會清除公鑰，前者同樣使管理中斷。
+  - 刪除或停用 primary channel（index 0）。
+- 預設拒絕、明確要求才允許：LoRa 的 `region`、`use_preset`、`modem_preset`、`bandwidth`、`spread_factor`、`coding_rate`、`frequency_offset`、`override_frequency`、`channel_num` 寫入後與管理端閘道節點自己的設定不同時，節點會離開閘道節點所在的無線電頻道，之後閘道節點無法再管理它。呼叫端需帶 `leave_gateway_radio: true`，且仍需確認碼；用於整個 mesh 換頻道時由遠而近逐一切換。
+- 需確認（`dangerous`）：上列 LoRa 欄位（與閘道節點相同時）、`tx_enabled`、`tx_power`；device 的 `role`；power 的睡眠與省電欄位（`is_power_saving`、`ls_secs`、`sds_secs`、`min_wake_secs`、`on_battery_shutdown_after_secs`），因為睡眠中的節點收不到管理指令；security 的 `admin_key`（其他位置）、`is_managed`、`admin_channel_enabled`、`serial_enabled`；primary channel 的名稱或金鑰變更（閘道節點從此聽不到該節點的廣播與未加密的拒絕回覆）；既有 secondary channel 的名稱或金鑰變更與刪除；重新開機與重新產生金鑰。
+- 其餘欄位為 `write`。網路相關欄位（Wi-Fi、乙太網路）只影響遠端節點自己的連線（例如它的 MQTT 上傳），不影響閘道節點與它的 LoRa 連線，因此不列為高風險，但預覽註明節點會重新開機。
+
+重新產生金鑰（`remote_security_regenerate_keys`）：
+
+- 送出私鑰與公鑰皆為空、其餘值為讀到的 security 區段。節點產生新的金鑰對後，閘道節點保存的是舊公鑰，而韌體不會以新公鑰取代（`NodeDB::updateUser`），因此在閘道節點學到新公鑰之前，遠端管理與加密 DM 都會失敗。
+- 指令送出後，服務在閘道節點的 NodeDB 刪除該節點（同 `node_remove`），再以 `nodeinfo_request` 向它要新的使用者資訊；收到時結果回報新公鑰，沒收到時說明節點下次廣播 NodeInfo 後會自動恢復。為此 `nodeinfo_request` 接受 NodeDB 中沒有的 `!id`，以 channel 0 送出。
+- 預覽說明：其他保存舊公鑰的節點在刪除該筆紀錄前，與它之間的加密 DM 都會失敗；把它的舊公鑰列為 admin key 的節點不再接受它的管理。
+- 不提供以私鑰設定遠端節點金鑰（本機 `security_set_keys` 的遠端版本），因為需要把另一顆節點的私鑰經 mesh 送出。
+
+重新開機（`remote_device_reboot`）：送出 `reboot_seconds` 後回傳讀回工作，在預定重新開機時間加 60 秒後以 `get_device_metadata_request` 確認節點回來，結果寫入 `probes`。
+
 ## 6. 資料儲存
 
 SQLite 資料庫位於 `/data/mesh-node-mcp.db`（WAL 模式）。服務共用單一連線，以鎖序列化存取，並在 worker 執行緒中執行，避免阻塞事件迴圈。啟動時依序套用尚未執行的遷移；若資料庫版本比目前程式新，拒絕啟動，不做修改。
@@ -348,7 +408,7 @@ SQLite 資料庫位於 `/data/mesh-node-mcp.db`（WAL 模式）。服務共用�
 
   - 對方沒有任何模組處理該請求時（例如沒有啟用 neighbor info），韌體回 `NO_RESPONSE`，結果為 `failed`；模組因節流略過時（`ignoreRequest`）沒有任何回覆，結果為 `no_response`。工具說明需提醒兩者的差別。
   - 韌體的 client API 對 `POSITION_APP` 與 `TELEMETRY_APP` 同樣有 10 秒間隔（`PhoneAPI::handleToRadioPacket`），`FirmwarePacer` 新增 `position` 種類；`NODEINFO_APP`、`NEIGHBORINFO_APP`、`PAXCOUNTER_APP` 沒有間隔限制，不排隊。
-  - `nodeinfo_request`：對方把請求中的 `User` 存入自己的 NodeDB（`NodeInfoModule::handleReceivedProtobuf`），所以是雙向交換；韌體不會改寫 client 送出的 NodeInfo 內容，因此請求一律以閘道節點 NodeDB 中自己的紀錄組成，不接受呼叫端指定。對方在 5 分鐘內送過自己的 NodeInfo、或頻道使用率超過 40% 時不回覆。閘道節點韌體只保留第一次學到的公鑰（`NodeDB::updateUser`），回覆帶著不同公鑰時不會更新，但 SDK 的副本會先被改成新公鑰；因此在送出前讀取已保存的公鑰，結果以 `public_key_status`（`same`、`new`、`differs`）標示，`differs` 時提示以 `node_add` 取代（需確認）。已保存公鑰而回覆的公鑰不同或沒有公鑰時，韌體整份丟棄該 NodeInfo，服務因此把 SDK 副本中該節點的使用者資訊還原為送出前的內容，讓 `node_list` 與 `node_add` 看到的與節點一致。
+  - `nodeinfo_request`：對方把請求中的 `User` 存入自己的 NodeDB（`NodeInfoModule::handleReceivedProtobuf`），所以是雙向交換；韌體不會改寫 client 送出的 NodeInfo 內容，因此請求一律以閘道節點 NodeDB 中自己的紀錄組成，不接受呼叫端指定。對方在 5 分鐘內送過自己的 NodeInfo、或頻道使用率超過 40% 時不回覆。閘道節點韌體只保留第一次學到的公鑰（`NodeDB::updateUser`），回覆帶著不同公鑰時不會更新，但 SDK 的副本會先被改成新公鑰；因此在送出前讀取已保存的公鑰，結果以 `public_key_status`（`same`、`new`、`differs`）標示，`differs` 時提示以 `node_add` 取代（需確認）。NodeDB 中沒有的節點可用 `!id` 指定，以 channel 0 送出（5-11 重新產生金鑰後的恢復流程）。已保存公鑰而回覆的公鑰不同或沒有公鑰時，韌體整份丟棄該 NodeInfo，服務因此把 SDK 副本中該節點的使用者資訊還原為送出前的內容，讓 `node_list` 與 `node_add` 看到的與節點一致。
   - `position_request`：手機送出的位置會被韌體依 channel 精度處理，送出 0,0 會被當成真的座標，因此請求只帶服務時鐘的 `time`。目標節點把只有時間的位置當成校時封包（`NodeDB::updatePosition`），只更新閘道節點紀錄的時間，不覆蓋其位置；若請求走主要 channel，目標節點在時鐘品質較低時也會採用這個時間。單播請求不會交給閘道節點自己的模組處理（`Router::sendLocal`），閘道節點自己的位置不受影響。回覆的座標已依對方 channel 的精度設定截短，結果附上 `precision_bits`。
   - `neighborinfo_request`：回覆列出對方直接聽到的節點與 SNR，以及對方的廣播間隔；名稱以閘道節點的 NodeDB 對應。
   - 每次請求都寫入 `probes`，`operation` 為 `nodeinfo`、`position`、`neighborinfo`，pax 與健康感測沿用 `telemetry` 並以 `telemetry_type` 區分。這些不影響 `watch_list` 的 traceroute 統計。
@@ -568,6 +628,7 @@ logging:
 │   │   ├── admin.py             # 送 AdminMessage 給閘道節點並確認回覆
 │   │   ├── remote_admin.py      # 經閘道節點送 PKI AdminMessage 給遠端節點、session passkey
 │   │   ├── remote.py            # 遠端探測、設定與連線狀態查詢、校時、最愛清單與影子清單
+│   │   ├── remote_config.py     # 遠端設定、owner、固定座標、忽略清單、channel、金鑰、重新開機
 │   │   ├── gateways.py
 │   │   ├── gateway_admin.py     # 新增、移除並保存動態閘道節點
 │   │   ├── nodes.py
@@ -657,3 +718,7 @@ logging:
 | OrbStack 轉接的 USB 序列埠在容器內的裝置路徑 | 部署文件 |
 | meshtasticd 模擬器映像檔能否用於 CI | 整合測試 |
 | 常見 MCP client 對單次工具呼叫的逾時預設，是否容許 `chat_wait` 的 300 秒上限 | 6-6、部署文件 |
+| 韌體是否容許中間有 `DISABLED` 的 channel（遠端刪除不前移後面的 channel） | 5-11 |
+| 2.7.15 的重新開機條件是否與 2.7.26 相同（`expect_restart` 依 2.7.26 推算） | 5-11 |
+| 遠端節點重新開機後多久能回覆 get 請求（讀回工作在 60 秒後開始） | 5-11 |
+| 遠端重新產生金鑰後，節點是否主動廣播新的 NodeInfo | 5-11 |
