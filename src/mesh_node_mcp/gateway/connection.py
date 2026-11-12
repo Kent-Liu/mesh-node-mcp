@@ -45,6 +45,7 @@ class MeshInterfaceLike(Protocol):
         wantAck: bool = False,
         hopLimit: int | None = None,
         pkiEncrypted: bool = False,
+        priority: Any = ...,
     ) -> Any: ...
 
     def close(self) -> None: ...

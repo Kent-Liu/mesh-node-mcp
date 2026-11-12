@@ -22,6 +22,12 @@ SENSITIVE_MODULE_FIELDS: frozenset[tuple[str, str]] = frozenset(
         ("mqtt", "password"),
     }
 )
+# Device connection status: the PIN is the node's fixed Bluetooth pairing PIN.
+SENSITIVE_CONNECTION_FIELDS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("bluetooth", "pin"),
+    }
+)
 
 
 def redact_sections(

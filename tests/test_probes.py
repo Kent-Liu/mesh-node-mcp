@@ -553,3 +553,71 @@ def test_probe_tools_through_an_mcp_client() -> None:
     (job,) = json.loads(status_text.text)["jobs"]
     assert job["state"] == "done" and job["results"][0]["outcome"] == "received"
     assert json.loads(listed_text.text)["jobs"][0]["results"] is None
+
+
+def test_position_requests_are_spaced_apart_from_telemetry() -> None:
+    setup = Setup(answer=False)
+
+    async def scenario():
+        await setup.diagnostics.request_position("gw", "RR1", timeout_seconds=0.01)
+        await setup.diagnostics.request_telemetry("gw", "RR1", timeout_seconds=0.01)
+        await setup.diagnostics.request_position("gw", "VB", timeout_seconds=0.01)
+
+    anyio.run(scenario)
+    # The firmware keeps one 10-second spacing per port.
+    assert setup.time.sleeps == [12.0]
+
+
+@pytest.mark.parametrize(
+    "send",
+    [
+        lambda d: d.request_nodeinfo("gw", "RR1", timeout_seconds=0.01),
+        lambda d: d.request_neighborinfo("gw", "RR1", timeout_seconds=0.01),
+        lambda d: d.request_telemetry("gw", "RR1", telemetry_type="pax", timeout_seconds=0.01),
+    ],
+)
+def test_ports_the_firmware_does_not_throttle_are_not_spaced(send: Any) -> None:
+    setup = Setup(answer=False)
+
+    async def scenario():
+        await send(setup.diagnostics)
+        await send(setup.diagnostics)
+
+    anyio.run(scenario)
+    assert setup.time.sleeps == [] and len(setup.iface.sent) == 2
+
+
+def test_other_requests_are_stored_with_their_operation() -> None:
+    setup = Setup(answer=False)
+
+    def on_send(packet_id: int, call: dict[str, Any]) -> None:
+        if call["portNum"] == portnums_pb2.PortNum.POSITION_APP:
+            position = {"latitudeI": 250300000, "longitudeI": 1215600000, "precisionBits": 13}
+            setup.fx.acks.on_event(reply("position", packet_id, RELAY, position=position))
+        elif call["portNum"] == portnums_pb2.PortNum.PAXCOUNTER_APP:
+            setup.fx.acks.on_event(reply("paxcounter", packet_id, RELAY, paxcounter={"wifi": 3}))
+
+    setup.iface.on_send = on_send
+
+    async def scenario():
+        await setup.diagnostics.request_position("gw", "RR1", principal="desktop")
+        await setup.diagnostics.request_telemetry("gw", "RR1", telemetry_type="pax")
+        await setup.diagnostics.request_nodeinfo("gw", "RR1", timeout_seconds=0.01)
+        await setup.diagnostics.request_neighborinfo("gw", "RR1", timeout_seconds=0.01)
+
+    anyio.run(scenario)
+    position, pax, nodeinfo, neighborinfo = setup.probes()
+    assert (position["operation"], position["outcome"], position["principal"]) == (
+        "position",
+        "received",
+        "desktop",
+    )
+    assert json.loads(position["result"])["position"]["latitude"] == 25.03
+    assert (pax["operation"], pax["telemetry_type"]) == ("telemetry", "pax")
+    assert json.loads(pax["result"]) == {"metrics": {"wifi": 3}}
+    assert (nodeinfo["operation"], nodeinfo["outcome"], nodeinfo["result"]) == (
+        "nodeinfo",
+        "no_response",
+        None,
+    )
+    assert neighborinfo["operation"] == "neighborinfo"

@@ -18,6 +18,7 @@ from meshtastic.protobuf import (
     admin_pb2,
     channel_pb2,
     config_pb2,
+    connection_status_pb2,
     localonly_pb2,
     mesh_pb2,
     module_config_pb2,
@@ -118,6 +119,19 @@ def build_channels() -> list[channel_pb2.Channel]:
     return [primary, team, *unused]
 
 
+def build_connection_status() -> connection_status_pb2.DeviceConnectionStatus:
+    """An ESP32 node on Wi-Fi with Bluetooth and serial, as AdminModule reports it."""
+    status = connection_status_pb2.DeviceConnectionStatus()
+    status.wifi.status.ip_address = 0x1E01A8C0  # 192.168.1.30, first octet lowest
+    status.wifi.status.is_connected = True
+    status.wifi.status.is_mqtt_connected = True
+    status.wifi.ssid = "field-net"
+    status.wifi.rssi = -61
+    status.bluetooth.pin = 123456
+    status.serial.baud = 115200
+    return status
+
+
 def build_nodes(gateway_num: int) -> dict[str, dict[str, Any]]:
     gateway_id = f"!{gateway_num:08x}"
     return {
@@ -206,6 +220,8 @@ class FakeFirmware:
         self.fixed_position: mesh_pb2.Position | None = None
         # Module config types this firmware knows; newer ones get an empty answer.
         self.module_types = set(admin_pb2.AdminMessage.ModuleConfigType.values())
+        self.connection_status = build_connection_status()
+        self.clock_set_to: int | None = None
 
     def handle(self, message: admin_pb2.AdminMessage) -> admin_pb2.AdminMessage | None:
         variant = message.WhichOneof("payload_variant")
@@ -236,6 +252,11 @@ class FakeFirmware:
         elif variant == "remove_fixed_position":
             self.fixed_position = None
             self.config.position.fixed_position = False
+        elif variant == "set_time_only":
+            self.clock_set_to = message.set_time_only
+        elif variant == "get_device_connection_status_request":
+            response.get_device_connection_status_response.CopyFrom(self.connection_status)
+            return response
         elif variant == "get_config_request":
             name = admin_pb2.AdminMessage.ConfigType.Name(message.get_config_request)
             section = name.removesuffix("_CONFIG").lower()
@@ -356,6 +377,7 @@ class FakeInterface:
         wantAck: bool = False,
         hopLimit: int | None = None,
         pkiEncrypted: bool = False,
+        priority: Any = None,
     ) -> mesh_pb2.MeshPacket:
         packet_id = self.next_packet_id
         self.next_packet_id += 1
@@ -368,6 +390,7 @@ class FakeInterface:
             "channelIndex": channelIndex,
             "hopLimit": hopLimit,
             "pkiEncrypted": pkiEncrypted,
+            "priority": priority,
         }
         self.sent.append(call)
         if self.on_send is not None:
@@ -590,6 +613,7 @@ class FakeRemoteNode:
         self.nodedb = set(nodedb or ())
         self.favorites: set[int] = set()
         self.contacts: dict[int, admin_pb2.SharedContact] = {}
+        self.clock_set_to: int | None = None
         # True: nothing comes back from the node, as when its refusal is sent on a
         # primary channel the gateway does not share.
         self.silent = False
@@ -647,6 +671,11 @@ class FakeRemoteNode:
             getattr(response.get_module_config_response, section).CopyFrom(
                 getattr(self.module_config, section)
             )
+        elif variant == "get_device_connection_status_request":
+            response.get_device_connection_status_response.CopyFrom(build_connection_status())
+        elif variant == "set_time_only":
+            self.clock_set_to = message.set_time_only
+            return "NONE", None
         elif variant == "set_favorite_node":
             if message.set_favorite_node in self.nodedb:
                 self.favorites.add(message.set_favorite_node)

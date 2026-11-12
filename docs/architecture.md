@@ -348,7 +348,7 @@ SQLite 資料庫位於 `/data/mesh-node-mcp.db`（WAL 模式）。服務共用�
 
   - 對方沒有任何模組處理該請求時（例如沒有啟用 neighbor info），韌體回 `NO_RESPONSE`，結果為 `failed`；模組因節流略過時（`ignoreRequest`）沒有任何回覆，結果為 `no_response`。工具說明需提醒兩者的差別。
   - 韌體的 client API 對 `POSITION_APP` 與 `TELEMETRY_APP` 同樣有 10 秒間隔（`PhoneAPI::handleToRadioPacket`），`FirmwarePacer` 新增 `position` 種類；`NODEINFO_APP`、`NEIGHBORINFO_APP`、`PAXCOUNTER_APP` 沒有間隔限制，不排隊。
-  - `nodeinfo_request`：對方把請求中的 `User` 存入自己的 NodeDB（`NodeInfoModule::handleReceivedProtobuf`），所以是雙向交換；韌體不會改寫 client 送出的 NodeInfo 內容，因此請求一律以閘道節點 NodeDB 中自己的紀錄組成，不接受呼叫端指定。對方在 5 分鐘內送過自己的 NodeInfo、或頻道使用率超過 40% 時不回覆。閘道節點韌體只保留第一次學到的公鑰（`NodeDB::updateUser`），回覆帶著不同公鑰時不會更新，但 SDK 的副本會先被改成新公鑰；因此在送出前讀取已保存的公鑰，結果以 `public_key_status`（`same`、`new`、`differs`）標示，`differs` 時提示以 `node_add` 取代（需確認）。
+  - `nodeinfo_request`：對方把請求中的 `User` 存入自己的 NodeDB（`NodeInfoModule::handleReceivedProtobuf`），所以是雙向交換；韌體不會改寫 client 送出的 NodeInfo 內容，因此請求一律以閘道節點 NodeDB 中自己的紀錄組成，不接受呼叫端指定。對方在 5 分鐘內送過自己的 NodeInfo、或頻道使用率超過 40% 時不回覆。閘道節點韌體只保留第一次學到的公鑰（`NodeDB::updateUser`），回覆帶著不同公鑰時不會更新，但 SDK 的副本會先被改成新公鑰；因此在送出前讀取已保存的公鑰，結果以 `public_key_status`（`same`、`new`、`differs`）標示，`differs` 時提示以 `node_add` 取代（需確認）。已保存公鑰而回覆的公鑰不同或沒有公鑰時，韌體整份丟棄該 NodeInfo，服務因此把 SDK 副本中該節點的使用者資訊還原為送出前的內容，讓 `node_list` 與 `node_add` 看到的與節點一致。
   - `position_request`：手機送出的位置會被韌體依 channel 精度處理，送出 0,0 會被當成真的座標，因此請求只帶服務時鐘的 `time`。目標節點把只有時間的位置當成校時封包（`NodeDB::updatePosition`），只更新閘道節點紀錄的時間，不覆蓋其位置；若請求走主要 channel，目標節點在時鐘品質較低時也會採用這個時間。單播請求不會交給閘道節點自己的模組處理（`Router::sendLocal`），閘道節點自己的位置不受影響。回覆的座標已依對方 channel 的精度設定截短，結果附上 `precision_bits`。
   - `neighborinfo_request`：回覆列出對方直接聽到的節點與 SNR，以及對方的廣播間隔；名稱以閘道節點的 NodeDB 對應。
   - 每次請求都寫入 `probes`，`operation` 為 `nodeinfo`、`position`、`neighborinfo`，pax 與健康感測沿用 `telemetry` 並以 `telemetry_type` 區分。這些不影響 `watch_list` 的 traceroute 統計。
@@ -582,7 +582,7 @@ logging:
 │   │   ├── backups.py           # 設定快照與還原
 │   │   ├── channels.py          # 讀取 channel
 │   │   ├── channel_admin.py     # 新增、修改、刪除 channel 與 channel URL
-│   │   └── device_actions.py    # reboot、shutdown、factory reset、NodeDB reset
+│   │   └── device_actions.py    # reboot、shutdown、factory reset、NodeDB reset、校時、連線狀態
 │   ├── safety/
 │   │   ├── risk.py              # 風險等級與 tool annotations
 │   │   ├── confirmation.py      # 兩段式確認碼

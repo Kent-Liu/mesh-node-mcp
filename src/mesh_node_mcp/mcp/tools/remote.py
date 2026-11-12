@@ -15,6 +15,7 @@ from mesh_node_mcp.mcp.tools.common import (
 from mesh_node_mcp.safety.redaction import REDACTED
 from mesh_node_mcp.safety.risk import Risk
 from mesh_node_mcp.services.backups import CONFIG_TYPES, MODULE_TYPES
+from mesh_node_mcp.services.device_actions import ConnectionStatusResult
 from mesh_node_mcp.services.operations import OperationResult
 from mesh_node_mcp.services.remote import (
     RemoteAdminKeyInfo,
@@ -165,6 +166,35 @@ A wrong public key stays until the entry is removed with remote_node_remove.
 {_TRANSMIT_RISK}
 """
 
+REMOTE_NODE_SET_TIME_DESCRIPTION = f"""\
+Set a remote node's clock to this service's time, through a gateway. Nodes
+without GPS or network time start without a correct clock, which skews the
+timestamps on their messages, telemetry and positions. The time is taken right
+before the command is sent; the LoRa delivery delay is not compensated.
+
+The node takes the time unless its clock already has NTP or GPS quality and was
+set within the last 30 minutes, and never takes a time before its firmware
+build date; nothing tells which happened.
+
+{_COMMAND_NOTE}
+
+{_REMOTE_NOTE}
+
+{_TRANSMIT_RISK}
+"""
+
+REMOTE_NODE_CONNECTION_STATUS_DESCRIPTION = f"""\
+Ask a remote node through a gateway for the status of its own links: Wi-Fi
+(SSID, IP address, RSSI), Ethernet, Bluetooth and serial, and whether it is
+connected to an MQTT or syslog server. Only interfaces the hardware has are
+listed. The Bluetooth pairing PIN is redacted. Allowed on any firmware the node
+answers on.
+
+{_REMOTE_NOTE}
+
+{_TRANSMIT_RISK}
+"""
+
 REMOTE_ADMIN_KEY_INFO = ToolSpec(
     name="remote_admin_key_info",
     title="Show the gateway's admin key setup",
@@ -207,6 +237,18 @@ REMOTE_NODE_ADD = ToolSpec(
     description=REMOTE_NODE_ADD_DESCRIPTION,
     risk=Risk.WRITE,
 )
+REMOTE_NODE_SET_TIME = ToolSpec(
+    name="remote_node_set_time",
+    title="Set a remote node's clock",
+    description=REMOTE_NODE_SET_TIME_DESCRIPTION,
+    risk=Risk.WRITE,
+)
+REMOTE_NODE_CONNECTION_STATUS = ToolSpec(
+    name="remote_node_connection_status",
+    title="Show a remote node's connection status",
+    description=REMOTE_NODE_CONNECTION_STATUS_DESCRIPTION,
+    risk=Risk.WRITE,
+)
 REMOTE_FAVORITE_LIST = ToolSpec(
     name="remote_favorite_list",
     title="Show a remote node's favorites",
@@ -222,6 +264,8 @@ SPECS = (
     REMOTE_NODE_SET_FAVORITE,
     REMOTE_NODE_REMOVE,
     REMOTE_NODE_ADD,
+    REMOTE_NODE_SET_TIME,
+    REMOTE_NODE_CONNECTION_STATUS,
     REMOTE_FAVORITE_LIST,
 )
 
@@ -350,6 +394,20 @@ def register(tools: ToolRegistrar, service: RemoteService) -> None:
                 manually_verified=manually_verified,
                 principal=principal_of(ctx),
             )
+
+    @tools.tool(REMOTE_NODE_SET_TIME)
+    async def remote_node_set_time(
+        gateway: GatewayArg, node: RemoteNodeArg, ctx: Context
+    ) -> OperationResult:
+        with reported_failures():
+            return await service.set_time(gateway, node, principal=principal_of(ctx))
+
+    @tools.tool(REMOTE_NODE_CONNECTION_STATUS)
+    async def remote_node_connection_status(
+        gateway: GatewayArg, node: RemoteNodeArg, ctx: Context
+    ) -> ConnectionStatusResult:
+        with reported_failures():
+            return await service.connection_status(gateway, node, principal=principal_of(ctx))
 
     @tools.tool(REMOTE_FAVORITE_LIST)
     async def remote_favorite_list(

@@ -107,8 +107,11 @@ risk of that call.
 | `node_get_info` | read | Owner, hardware, firmware, role, battery, channel utilization |
 | `node_list` | read | Nodes in the NodeDB with SNR, hops, last heard, battery and power source; compact rows by default, counts of nodes heard over radio, MQTT or both in a time window |
 | `telemetry_get` | read | Latest telemetry the gateway has received |
-| `telemetry_request` | write | Ask a node for fresh telemetry |
+| `telemetry_request` | write | Ask a node for fresh telemetry, including health sensors and pax counts |
 | `traceroute` | write | Trace the route to a node |
+| `nodeinfo_request` | write | Exchange user info with a node and check its public key against the stored one |
+| `position_request` | write | Ask a node for its position, without sending the gateway's coordinates |
+| `neighborinfo_request` | write | Ask a node which nodes it hears directly, with SNR |
 | `probe_start` | write | Traceroute or request telemetry from several nodes in a background job |
 | `probe_status` | read | Progress and per-node results of probe jobs |
 | `probe_cancel` | write | Stop a running probe job |
@@ -155,6 +158,8 @@ risk of that call.
 | `device_shutdown` | dangerous | Power off the node |
 | `device_factory_reset` | dangerous | Factory reset the node |
 | `device_nodedb_reset` | dangerous | Clear the node database |
+| `node_set_time` | write | Set the node's clock to the service's time |
+| `node_connection_status` | read | The node's Wi-Fi, Ethernet, Bluetooth and serial link status |
 | `remote_admin_key_info` | read | The gateway's public key and how to make a remote node trust it |
 | `remote_node_probe` | write | Check over the mesh whether a remote node accepts the gateway, and its firmware |
 | `remote_node_list` | read | Remote nodes probed or administered, trust state, last answer and error |
@@ -162,6 +167,8 @@ risk of that call.
 | `remote_node_set_favorite` | write | Mark or unmark a favorite on a remote node |
 | `remote_node_remove` | write | Delete a node from a remote node's NodeDB |
 | `remote_node_add` | write | Add or update a node in a remote node's NodeDB |
+| `remote_node_set_time` | write | Set a remote node's clock to the service's time |
+| `remote_node_connection_status` | write | A remote node's Wi-Fi, Ethernet, Bluetooth and serial link status |
 | `remote_favorite_list` | read | A remote node's favorites as recorded by the service (shadow list) |
 | `discovery_serial_ports` | read | List serial ports and mark likely Meshtastic devices |
 | `discovery_serial_probe` | write | Identify the node on a serial port |

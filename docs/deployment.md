@@ -169,9 +169,9 @@ shadow list.
 
 A remote node never acknowledges a command it carried out, such as a favorite
 change; the firmware only answers refusals. So `remote_node_set_favorite`,
-`remote_node_remove` and `remote_node_add` wait `remote_admin.command_wait_seconds` (30 by default) for a refusal and
-then report the command as sent, with `remote_acknowledged` false and the
-shadow entry `unconfirmed`. That is the normal result. When the remote node is
+`remote_node_remove`, `remote_node_add` and `remote_node_set_time` wait `remote_admin.command_wait_seconds` (30 by default) for a refusal and
+then report the command as sent, with `remote_acknowledged` false and, for
+favorites, the shadow entry `unconfirmed`. That is the normal result. When the remote node is
 a direct neighbour of the gateway, the gateway may also report
 `MAX_RETRANSMIT`, because nothing acknowledged the packet; the command may
 still have been carried out, and the result says so. A command can take two
@@ -186,7 +186,7 @@ requests, since the session passkey is fetched first.
   Changes made in the phone app do not show up.
 - Changing the gateway's key pair ends remote administration on every node
   that holds the old key, and `remote_node_list` starts over for the new key.
-- To keep agents away from remote administration, list the eight `remote_*`
+- To keep agents away from remote administration, list the ten `remote_*`
   tools in `safety.disabled_tools`.
 
 ## Watching nodes over time

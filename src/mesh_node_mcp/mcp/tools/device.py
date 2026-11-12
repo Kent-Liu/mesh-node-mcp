@@ -14,7 +14,7 @@ from mesh_node_mcp.mcp.tools.common import (
     reported_failures,
 )
 from mesh_node_mcp.safety.risk import Risk
-from mesh_node_mcp.services.device_actions import DeviceActionService
+from mesh_node_mcp.services.device_actions import ConnectionStatusResult, DeviceActionService
 from mesh_node_mcp.services.operations import OperationResult
 
 _CONFIRMATION = """\
@@ -67,6 +67,30 @@ Risk: dangerous. Needs a confirmation code; refused on read-only gateways and
 recorded in the audit log.
 """
 
+NODE_SET_TIME_DESCRIPTION = """\
+Set a gateway node's clock to this service's time. Nodes without GPS or network
+time start without a correct clock, which skews the timestamps on their
+messages, telemetry and positions.
+
+The node takes the time unless its clock already has NTP or GPS quality and was
+set within the last 30 minutes, and never takes a time before its firmware
+build date. It accepts the command either way, so the result does not confirm
+that the clock changed. Sent over the gateway's USB/TCP link, not over LoRa.
+
+Risk: write. Changes node state; refused on read-only gateways and recorded in
+the audit log.
+"""
+
+NODE_CONNECTION_STATUS_DESCRIPTION = """\
+Ask a gateway node for the status of its own links: Wi-Fi (SSID, IP address,
+RSSI), Ethernet, Bluetooth and serial, and whether it is connected to an MQTT
+or syslog server. Only interfaces the hardware has are listed. The Bluetooth
+pairing PIN is redacted.
+
+Risk: read-only. Asks the node over the gateway's USB/TCP link and sends
+nothing over LoRa.
+"""
+
 DEVICE_REBOOT = ToolSpec(
     name="device_reboot",
     title="Reboot node",
@@ -92,7 +116,27 @@ DEVICE_NODEDB_RESET = ToolSpec(
     risk=Risk.DANGEROUS,
 )
 
-SPECS = (DEVICE_REBOOT, DEVICE_SHUTDOWN, DEVICE_FACTORY_RESET, DEVICE_NODEDB_RESET)
+NODE_SET_TIME = ToolSpec(
+    name="node_set_time",
+    title="Set node clock",
+    description=NODE_SET_TIME_DESCRIPTION,
+    risk=Risk.WRITE,
+)
+NODE_CONNECTION_STATUS = ToolSpec(
+    name="node_connection_status",
+    title="Show node connection status",
+    description=NODE_CONNECTION_STATUS_DESCRIPTION,
+    risk=Risk.READ,
+)
+
+SPECS = (
+    DEVICE_REBOOT,
+    DEVICE_SHUTDOWN,
+    DEVICE_FACTORY_RESET,
+    DEVICE_NODEDB_RESET,
+    NODE_SET_TIME,
+    NODE_CONNECTION_STATUS,
+)
 
 DelayArg = Annotated[
     int, Field(ge=0, le=300, description="Seconds before the node acts on the command")
@@ -158,3 +202,13 @@ def register(tools: ToolRegistrar, service: DeviceActionService) -> None:
             return await service.reset_nodedb(
                 gateway, principal=principal_of(ctx), confirmation_code=confirmation_code
             )
+
+    @tools.tool(NODE_SET_TIME)
+    async def node_set_time(gateway: GatewayArg, ctx: Context) -> OperationResult:
+        with reported_failures():
+            return await service.set_time(gateway, principal=principal_of(ctx))
+
+    @tools.tool(NODE_CONNECTION_STATUS)
+    async def node_connection_status(gateway: GatewayArg) -> ConnectionStatusResult:
+        with reported_failures():
+            return await service.connection_status(gateway)

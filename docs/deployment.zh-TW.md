@@ -149,8 +149,8 @@ WSL 發行版內執行 Docker Engine，之後比照 Linux 設定。
 到達的回覆，仍會記錄在 `remote_node_list` 與影子清單。
 
 遠端節點成功執行指令（例如變更最愛）後不會回覆，韌體只回覆拒絕。因此
-`remote_node_set_favorite`、`remote_node_remove`、`remote_node_add` 等待 `remote_admin.command_wait_seconds`（預設 30 秒）
-看有沒有被拒絕，之後回報指令已送出，`remote_acknowledged` 為 false，影子清單項目為
+`remote_node_set_favorite`、`remote_node_remove`、`remote_node_add`、`remote_node_set_time` 等待 `remote_admin.command_wait_seconds`（預設 30 秒）
+看有沒有被拒絕，之後回報指令已送出，`remote_acknowledged` 為 false，最愛的影子清單項目為
 `unconfirmed`，這是正常結果。遠端節點就在閘道節點旁邊時，因為沒有節點確認收到封包，
 閘道節點也可能回報 `MAX_RETRANSMIT`，但指令可能已經執行，結果中會註明。因為要先取得
 session passkey，一個指令可能需要兩個請求。
@@ -162,7 +162,7 @@ session passkey，一個指令可能需要兩個請求。
   `remote_node_remove`、`remote_node_add` 所做的變更。在手機 App 上做的變更不會反映。
 - 變更閘道節點的金鑰對後，所有存著舊公鑰的節點都不再接受遠端管理，
   `remote_node_list` 也會針對新金鑰重新開始。
-- 若不想讓 Agent 做遠端管理，把八個 `remote_*` 工具列入 `safety.disabled_tools`。
+- 若不想讓 Agent 做遠端管理，把十個 `remote_*` 工具列入 `safety.disabled_tools`。
 
 ## 長期觀察節點
 

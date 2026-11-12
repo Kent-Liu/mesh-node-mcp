@@ -1,9 +1,13 @@
+import time
 from typing import Any
 
 import anyio
 import pytest
 
 from mesh_node_mcp.errors import ToolFailure
+from mesh_node_mcp.gateway.models import ReadOnlyReason
+from mesh_node_mcp.safety.redaction import REDACTED
+from mesh_node_mcp.services.device_actions import format_ipv4
 from mesh_node_mcp.services.operations import OperationStatus
 from mesh_node_mcp.storage.repositories import recent_audit
 from tests.fakes import DirectCaller, FakeInterface, connected_status, make_fixture
@@ -78,3 +82,47 @@ def test_nodedb_reset() -> None:
     s = Setup()
     s.confirm("reset_nodedb")
     assert s.iface.admin_messages[0].nodedb_reset is True
+
+
+def test_set_time_sends_the_service_clock_without_confirmation() -> None:
+    s = Setup()
+    before = int(time.time())
+    result = s.run("set_time")
+    assert result.status is OperationStatus.APPLIED and result.risk == "write"
+    sent = s.iface.admin_messages[0].set_time_only
+    assert before <= sent <= int(time.time())
+    assert s.iface.firmware.clock_set_to == sent
+    assert any("30 minutes" in w for w in result.warnings)
+    assert result.detail == {"admin_messages_sent": 1, "admin_messages_acknowledged": 1}
+    assert s.fixture.database.run_sync(recent_audit)[0]["action"] == "node_set_time"
+
+
+def test_set_time_is_refused_on_read_only_gateways() -> None:
+    iface = FakeInterface()
+    status = connected_status("gw", read_only_reasons=[ReadOnlyReason.GATEWAY_CONFIG])
+    services, _ = make_fixture(DirectCaller({"gw": iface}), [status])
+    with pytest.raises(ToolFailure) as info:
+        anyio.run(lambda: services.device.set_time("gw", principal=None))
+    assert info.value.code == "read_only" and iface.sent == []
+
+
+def test_connection_status_lists_interfaces_with_the_pin_hidden() -> None:
+    s = Setup()
+    result = anyio.run(lambda: s.services.device.connection_status("gw"))
+    assert sorted(result.interfaces) == ["bluetooth", "serial", "wifi"]
+    wifi = result.interfaces["wifi"]
+    assert wifi["status"]["ip_address"] == "192.168.1.30"
+    assert (wifi["ssid"], wifi["rssi"], wifi["status"]["is_mqtt_connected"]) == (
+        "field-net",
+        -61,
+        True,
+    )
+    assert result.interfaces["bluetooth"]["pin"] == REDACTED
+    assert result.redacted_fields == ["connection.bluetooth.pin"]
+    assert result.node is None
+    assert s.iface.admin_messages[0].get_device_connection_status_request is True
+
+
+def test_unset_address_is_null() -> None:
+    assert format_ipv4(0) is None
+    assert format_ipv4(0x0100000A) == "10.0.0.1"

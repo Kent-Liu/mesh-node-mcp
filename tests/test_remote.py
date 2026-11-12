@@ -807,3 +807,55 @@ def test_remote_tools_over_mcp() -> None:
 
     assert result.is_error is False
     assert result.structured_content["public_key"] == base64.b64encode(GATEWAY_KEY).decode()
+
+
+def test_remote_set_time_sends_the_time_after_the_passkey_round_trip() -> None:
+    rm = remote_fixture()
+    rm.clock.advance(40)
+
+    result = run(lambda: rm.service.set_time("gw", REMOTE_ID, principal="agent"))
+
+    assert result.status == "applied" and result.risk == "write"
+    assert rm.variants() == ["get_device_metadata_request", "set_time_only"]
+    assert rm.sent[-1]["data"].session_passkey == rm.node._passkey
+    assert result.detail is not None
+    assert result.detail["time_sent"] == rm.node.clock_set_to == 1_789_600_000 + rm.clock.now
+    assert result.detail["remote_acknowledged"] is False
+    assert any("cannot be confirmed" in w for w in result.warnings)
+    assert any("30 minutes" in w for w in result.warnings)
+    assert rm.audit()[0]["action"] == "remote_node_set_time"
+
+
+def test_remote_set_time_refused_by_an_untrusting_node() -> None:
+    rm = remote_fixture(trusted=False)
+
+    with pytest.raises(ToolFailure) as info:
+        run(lambda: rm.service.set_time("gw", REMOTE_ID, principal=None))
+
+    assert info.value.code == "remote_not_trusted"
+    assert rm.node.clock_set_to is None
+
+
+def test_remote_connection_status_shares_the_get_flow() -> None:
+    rm = remote_fixture()
+
+    result = run(lambda: rm.service.connection_status("gw", REMOTE_ID, principal=None))
+
+    assert (result.node, result.node_name) == (REMOTE_ID, "Hill Site")
+    assert result.interfaces["wifi"]["status"]["ip_address"] == "192.168.1.30"
+    assert result.interfaces["bluetooth"]["pin"] == REDACTED
+    assert rm.variants() == ["get_device_connection_status_request"]
+    assert rm.audit()[0]["action"] == "remote_node_connection_status"
+    listed = run(lambda: rm.service.list_nodes("gw"))
+    assert [n.trust for n in listed.nodes] == ["trusted"]
+
+
+def test_remote_connection_status_without_an_answer() -> None:
+    rm = remote_fixture()
+    rm.node.silent = True
+
+    with pytest.raises(ToolFailure) as info:
+        run(lambda: rm.service.connection_status("gw", REMOTE_ID, principal=None))
+
+    assert info.value.code == "remote_no_response"
+    assert rm.audit()[0]["action"] == "remote_node_connection_status"

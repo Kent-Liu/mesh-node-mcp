@@ -95,8 +95,11 @@ TLS 的反向代理連線，不要把 8080 port 直接開放到網際網路。
 | `node_get_info` | read | owner、硬體、韌體、role、電量、channel utilization |
 | `node_list` | read | NodeDB 中的節點：SNR、hops、last heard、電量與供電來源；預設精簡列，並統計時窗內只走無線電、只走 MQTT、兩者皆有的節點數 |
 | `telemetry_get` | read | 閘道節點最近收到的 telemetry |
-| `telemetry_request` | write | 向節點請求最新 telemetry |
+| `telemetry_request` | write | 向節點請求最新 telemetry，包括健康感測與人流計數 |
 | `traceroute` | write | 追蹤到節點的路徑 |
+| `nodeinfo_request` | write | 與節點交換使用者資訊，並比對對方公鑰與已保存的是否相同 |
+| `position_request` | write | 向節點請求位置，不送出閘道節點的座標 |
+| `neighborinfo_request` | write | 向節點請求它直接聽到的節點與 SNR |
 | `probe_start` | write | 以背景工作對多個節點送 traceroute 或 telemetry 請求 |
 | `probe_status` | read | 批次探測工作的進度與各節點結果 |
 | `probe_cancel` | write | 停止執行中的批次探測工作 |
@@ -143,6 +146,8 @@ TLS 的反向代理連線，不要把 8080 port 直接開放到網際網路。
 | `device_shutdown` | dangerous | 關機 |
 | `device_factory_reset` | dangerous | 恢復原廠設定 |
 | `device_nodedb_reset` | dangerous | 清除節點資料庫 |
+| `node_set_time` | write | 以服務的時鐘校正節點時間 |
+| `node_connection_status` | read | 節點的 Wi-Fi、乙太網路、藍牙、序列埠連線狀態 |
 | `remote_admin_key_info` | read | 閘道節點的公鑰，以及讓遠端節點信任它的步驟 |
 | `remote_node_probe` | write | 透過 mesh 確認遠端節點是否接受閘道節點，並取得韌體版本 |
 | `remote_node_list` | read | 探測或管理過的遠端節點、信任狀態、最後回覆與錯誤 |
@@ -150,6 +155,8 @@ TLS 的反向代理連線，不要把 8080 port 直接開放到網際網路。
 | `remote_node_set_favorite` | write | 在遠端節點加入或移除最愛 |
 | `remote_node_remove` | write | 從遠端節點的 NodeDB 刪除節點 |
 | `remote_node_add` | write | 在遠端節點的 NodeDB 新增或更新節點 |
+| `remote_node_set_time` | write | 以服務的時鐘校正遠端節點時間 |
+| `remote_node_connection_status` | write | 遠端節點的 Wi-Fi、乙太網路、藍牙、序列埠連線狀態 |
 | `remote_favorite_list` | read | 服務記錄的遠端節點最愛清單（影子清單） |
 | `discovery_serial_ports` | read | 列出序列埠並標示疑似 Meshtastic 的裝置 |
 | `discovery_serial_probe` | write | 識別序列埠上的節點 |

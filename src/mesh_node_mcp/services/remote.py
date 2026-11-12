@@ -1,6 +1,7 @@
-"""Administering remote nodes through a gateway: trust checks, config reads,
-favorites and NodeDB entries, with the list of manageable nodes and a shadow
-copy of their favorites (F-26..F-29, F-33..F-35, F-39).
+"""Administering remote nodes through a gateway: trust checks, config and
+connection status reads, clock, favorites and NodeDB entries, with the list of
+manageable nodes and a shadow copy of their favorites (F-26..F-29, F-33..F-35,
+F-39, F-45).
 
 Every request here transmits on the mesh, so it is refused on read-only
 gateways, rate limited and audited even when it only reads. Answers over
@@ -43,6 +44,11 @@ from mesh_node_mcp.safety.risk import Risk
 from mesh_node_mcp.services.access import GatewayCaller, call_gateway, lookup_status
 from mesh_node_mcp.services.audit import AuditLog
 from mesh_node_mcp.services.backups import CONFIG_TYPES, MODULE_TYPES
+from mesh_node_mcp.services.device_actions import (
+    SET_TIME_NOTE,
+    ConnectionStatusResult,
+    read_connection_status,
+)
 from mesh_node_mcp.services.node_settings import (
     ContactRequest,
     contact_arguments,
@@ -307,6 +313,14 @@ class _SentCommand:
     unacknowledged: bool
 
 
+@dataclass(frozen=True, slots=True)
+class _Queried:
+    target: RemoteTarget
+    message: admin_pb2.AdminMessage
+    warnings: list[str]
+    started: float
+
+
 class RemoteService:
     def __init__(
         self,
@@ -401,22 +415,9 @@ class RemoteService:
         action = "remote_config_get"
         parameters = {"node": node, "section": section}
         request, answer_field, prefix = _config_request(section)
-        started = self._clock()
-        try:
-            target = await self._prepare(gateway, node)
-            answer = await self._sender.request(target, request, answer=answer_field)
-            record, became_trusted = await self._record_contact(target, answer)
-            if answer.state == "no_response":
-                self._watch(
-                    _Late("contact", target, answer.packet_id, answer.sent_at, answer_field)
-                )
-            if answer.state != "answered" or answer.message is None:
-                raise _failure(answer, target, self._sender.reply_timeout_seconds)
-        except ToolFailure as failure:
-            await self._record_failure(action, gateway, node, parameters, principal, failure)
-            raise
-        container = getattr(answer.message, answer_field)
-        warnings = _contact_warnings(record, became_trusted)
+        queried = await self._query(action, gateway, node, parameters, principal, request)
+        container = getattr(queried.message, answer_field)
+        warnings = queried.warnings
         if container.HasField(section):
             values = message_to_dict(getattr(container, section))
         else:
@@ -427,24 +428,93 @@ class RemoteService:
         sensitive = SENSITIVE_CONFIG_FIELDS if prefix == "config" else SENSITIVE_MODULE_FIELDS
         sections = {section: values}
         redacted = redact_sections(sections, sensitive, prefix=prefix)
-        await self._audit.record(
-            action=action,
-            principal=principal,
-            gateway_id=gateway,
-            target=target.id,
-            parameters=parameters,
-            outcome="success",
-            detail=f"read {prefix}.{section}",
+        await self._record_read(
+            action, gateway, queried.target, parameters, principal, f"read {prefix}.{section}"
         )
         return RemoteConfigResult(
             gateway=gateway,
-            node=target.id,
-            node_name=target.long_name,
+            node=queried.target.id,
+            node_name=queried.target.long_name,
             section=section,
             values=sections[section],
             redacted_fields=redacted,
-            elapsed_seconds=round(self._clock() - started, 1),
+            elapsed_seconds=round(self._clock() - queried.started, 1),
             warnings=warnings,
+        )
+
+    async def connection_status(
+        self, gateway: str, node: str, *, principal: str | None
+    ) -> ConnectionStatusResult:
+        action = "remote_node_connection_status"
+        parameters = {"node": node}
+        queried = await self._query(
+            action,
+            gateway,
+            node,
+            parameters,
+            principal,
+            admin_pb2.AdminMessage(get_device_connection_status_request=True),
+        )
+        interfaces, redacted = read_connection_status(
+            queried.message.get_device_connection_status_response
+        )
+        await self._record_read(
+            action, gateway, queried.target, parameters, principal, "read connection status"
+        )
+        return ConnectionStatusResult(
+            gateway=gateway,
+            node=queried.target.id,
+            node_name=queried.target.long_name,
+            interfaces=interfaces,
+            redacted_fields=redacted,
+            elapsed_seconds=round(self._clock() - queried.started, 1),
+            warnings=queried.warnings,
+        )
+
+    async def set_time(self, gateway: str, node: str, *, principal: str | None) -> OperationResult:
+        """Set the remote node's clock to the service's time (set_time_only)."""
+        planned_target: dict[str, Any] = {}
+
+        async def plan() -> OperationPlan:
+            target = await self._sender.resolve(gateway, node)
+            planned_target["target"] = target
+            return OperationPlan(
+                summary=(
+                    f"set the clock of remote node {target.id} to the service's time "
+                    f"through gateway '{gateway}'"
+                ),
+                is_action=True,
+                warnings=[SET_TIME_NOTE],
+            )
+
+        async def apply(planned: OperationPlan) -> dict[str, Any]:
+            target: RemoteTarget = planned_target["target"]
+            sent_time: list[int] = []
+
+            def message() -> admin_pb2.AdminMessage:
+                # Taken right before each send, after any passkey round trip.
+                sent_time.append(int(self._now()))
+                return admin_pb2.AdminMessage(set_time_only=sent_time[-1])
+
+            sent = await self._send_command(target, message)
+            self._watch_command(sent)
+            planned.warnings.extend(self._command_warnings(sent, shadow=False))
+            return {
+                "remote_acknowledged": sent.acknowledged,
+                "time_sent": sent_time[-1],
+                "firmware_version": sent.record.firmware,
+            }
+
+        return await self._runner.run(
+            action="remote_node_set_time",
+            risk=Risk.WRITE,
+            gateway=gateway,
+            parameters={"node": node},
+            principal=principal,
+            confirmation_code=None,
+            plan=plan,
+            apply=apply,
+            target=node,
         )
 
     async def set_favorite(
@@ -783,16 +853,23 @@ class RemoteService:
         await self._database.run(settle)
 
     async def _send_command(
-        self, target: RemoteTarget, message: admin_pb2.AdminMessage
+        self,
+        target: RemoteTarget,
+        message: admin_pb2.AdminMessage | Callable[[], admin_pb2.AdminMessage],
     ) -> _SentCommand:
-        """Send one admin command and raise unless it was sent and not refused."""
+        """Send one admin command and raise unless it was sent and not refused.
+
+        `message` can be a function building the command, called right before
+        each send, for commands carrying the current time.
+        """
+        build = message if callable(message) else lambda: message
         became_trusted = await self._ensure_write_session(target)
-        answer = await self._sender.request(target, message)
+        answer = await self._sender.request(target, build())
         if answer.state == "rejected" and answer.error_reason == "ADMIN_BAD_SESSION_KEY":
             # The node restarted or dropped the passkey early; get a new one once.
             self._sender.forget_session(target)
             became_trusted |= await self._ensure_write_session(target)
-            answer = await self._sender.request(target, message)
+            answer = await self._sender.request(target, build())
         record, trusted_now = await self._record_contact(target, answer, command=True)
         unacknowledged = answer.state == "failed" and answer.error_reason in UNACKNOWLEDGED_REASONS
         if answer.state == "rejected" or (answer.state == "failed" and not unacknowledged):
@@ -967,6 +1044,58 @@ class RemoteService:
                 )
             )
 
+    async def _query(
+        self,
+        action: str,
+        gateway: str,
+        node: str,
+        parameters: dict[str, Any],
+        principal: str | None,
+        request: admin_pb2.AdminMessage,
+    ) -> _Queried:
+        """Send one get request and return the node's answer, or raise and audit why not.
+
+        The answer field is the request's oneof field with _request replaced by
+        _response. An answer arriving after the wait still updates the list of
+        manageable nodes.
+        """
+        variant = request.WhichOneof("payload_variant") or ""
+        answer_field = variant.removesuffix("_request") + "_response"
+        started = self._clock()
+        try:
+            target = await self._prepare(gateway, node)
+            answer = await self._sender.request(target, request, answer=answer_field)
+            record, became_trusted = await self._record_contact(target, answer)
+            if answer.state == "no_response":
+                self._watch(
+                    _Late("contact", target, answer.packet_id, answer.sent_at, answer_field)
+                )
+            if answer.state != "answered" or answer.message is None:
+                raise _failure(answer, target, self._sender.reply_timeout_seconds)
+        except ToolFailure as failure:
+            await self._record_failure(action, gateway, node, parameters, principal, failure)
+            raise
+        return _Queried(target, answer.message, _contact_warnings(record, became_trusted), started)
+
+    async def _record_read(
+        self,
+        action: str,
+        gateway: str,
+        target: RemoteTarget,
+        parameters: dict[str, Any],
+        principal: str | None,
+        detail: str,
+    ) -> None:
+        await self._audit.record(
+            action=action,
+            principal=principal,
+            gateway_id=gateway,
+            target=target.id,
+            parameters=parameters,
+            outcome="success",
+            detail=detail,
+        )
+
     async def _record_failure(
         self,
         action: str,
@@ -1106,6 +1235,7 @@ def _enum_name(enum_type: Any, value: int) -> str:
 
 
 def _config_request(section: str) -> tuple[admin_pb2.AdminMessage, str, str]:
+    """The get request for a section, its answer field and the section's prefix."""
     if section in CONFIG_TYPES:
         return (
             admin_pb2.AdminMessage(get_config_request=CONFIG_TYPES[section]),
