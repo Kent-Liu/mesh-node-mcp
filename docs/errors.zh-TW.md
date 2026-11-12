@@ -110,6 +110,9 @@ code = match.group(1) if match else None
 | `remote_unreachable` | 指令沒有送達遠端節點，例如沒有路由或重送次數用完。 | `traceroute` 可看出有沒有路由；稍後重試。 | 稍後 |
 | `remote_no_response` | 遠端節點在等待時間內沒有回應查詢。五分鐘內到達的回應仍會記錄，可在 `remote_node_list` 看到。 | 稍後查看 `remote_node_list`，或重試。 | 稍後 |
 | `remote_firmware_unsupported` | 遠端節點韌體早於 2.7.15 或版本不明，只能查詢。 | 到現場更新韌體。 | 否 |
+| `remote_section_missing` | 遠端節點的回覆裡沒有要求的設定區段，通常是韌體編譯時沒有包含該 module。 | 確認區段名稱；韌體沒有的 module 無法寫入。 | 否 |
+| `remote_lockout` | 新的 `security.admin_key` 清單不含這個閘道節點的公鑰，寫入後節點就不再接受它的指令。 | 清單中保留閘道節點的公鑰（`remote_admin_key_info`）。 | 否 |
+| `leaves_gateway_radio` | 這個 LoRa 變更會讓節點改用閘道節點沒有使用的無線電設定，之後閘道節點就連不到它。 | 只在整個 mesh 換設定時使用：由遠而近逐一變更，並帶 `leave_gateway_radio: true`。 | 否 |
 
 ### Webhook 與對話
 

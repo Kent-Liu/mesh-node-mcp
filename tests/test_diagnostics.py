@@ -327,6 +327,22 @@ def test_nodeinfo_request_skipped_by_the_node_is_no_response() -> None:
     assert (result.outcome, result.user, result.public_key_status) == ("no_response", None, None)
 
 
+def test_nodeinfo_request_accepts_a_node_the_gateway_has_not_stored() -> None:
+    iface = FakeInterface()
+    fx = fixture(iface)
+
+    result = run(lambda: fx.diagnostics.request_nodeinfo("gw", "!0badcafe", timeout_seconds=0.01))
+
+    call = iface.sent[0]
+    assert (call["destinationId"], call["channelIndex"]) == (0x0BADCAFE, 0)
+    assert (result.node, result.outcome) == ("!0badcafe", "no_response")
+    with pytest.raises(ToolFailure) as unknown_name:
+        run(lambda: fx.diagnostics.request_nodeinfo("gw", "Nobody"))
+    assert unknown_name.value.code == "node_not_found"
+    with pytest.raises(ToolFailure):
+        run(lambda: fx.diagnostics.request_telemetry("gw", "!0badcafe"))
+
+
 def test_position_request_carries_only_the_time() -> None:
     iface = FakeInterface()
     fx = fixture(iface)

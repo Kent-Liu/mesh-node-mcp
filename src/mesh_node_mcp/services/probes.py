@@ -1,4 +1,5 @@
-"""Background batches of traceroutes or telemetry requests (C-7).
+"""Background batches of traceroutes or telemetry requests (C-7), and read-back
+jobs after remote writes that restart the node (F-37).
 
 A job probes its nodes one after another on one gateway, paced by the firmware
 limits, and keeps going when the client that started it disconnects. Each
@@ -6,6 +7,11 @@ attempt lands in the probes table as it finishes, so a job's status shows the
 results so far. A gateway runs at most one job at a time: starting another
 while one runs returns an error naming the running job, which also keeps a
 retried start from sending a second batch.
+
+Read-back jobs are started by the remote configuration tools, not by
+probe_start, and do not take the gateway's job slot: each one is a few get
+requests to a single node. They wait for the node to come back, then read until
+it answers or the attempts run out.
 
 Jobs live in memory while they run and in the database for their status. A
 restart cuts a running job off; it is then reported as interrupted.
@@ -63,6 +69,7 @@ MAX_JOB_NODES = 50
 JOB_BUFFER = 100
 
 type ProbeOperation = Literal["traceroute", "telemetry"]
+type JobOperation = Literal["traceroute", "telemetry", "remote_readback"]
 type JobState = Literal["running", "done", "cancelled", "interrupted"]
 type ItemOutcome = Literal["received", "failed", "no_response", "not_sent", "pending"]
 
@@ -99,6 +106,16 @@ class ProbeItem(BaseModel):
     towards: list[RouteHop] | None = None
     back: list[RouteHop] | None = None
     metrics: dict[str, Any] | None = None
+    attempts: int | None = Field(default=None, description="Read-back jobs: reads sent so far")
+    verified: bool | None = Field(
+        default=None,
+        description=(
+            "Read-back jobs: whether the node holds the written values; null until it answers"
+        ),
+    )
+    mismatched_fields: list[str] | None = Field(
+        default=None, description="Read-back jobs: fields holding another value than written"
+    )
 
 
 class ProbeJobCounts(BaseModel):
@@ -112,8 +129,11 @@ class ProbeJobCounts(BaseModel):
 class ProbeJobStatus(BaseModel):
     job_id: str
     gateway: str
-    operation: ProbeOperation
+    operation: JobOperation
     telemetry_type: TelemetryType | None = None
+    readback: str | None = Field(
+        default=None, description="Read-back jobs: what is read, for example config.lora"
+    )
     state: JobState
     detail: str | None = None
     created_at: datetime
@@ -134,9 +154,40 @@ class ProbeCancelResult(BaseModel):
     detail: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class ReadbackAttempt:
+    outcome: Literal["received", "failed", "no_response"]
+    sent_at: int
+    elapsed_seconds: float
+    error_reason: str | None = None
+    verified: bool | None = None
+    mismatched_fields: list[str] = field(default_factory=list)
+    final: bool = False
+    """No point in trying again, for example the node refused this gateway."""
+
+
+@dataclass(frozen=True, slots=True)
+class ReadbackPlan:
+    gateway: str
+    node_num: int
+    node_id: str
+    node_name: str | None
+    reads: str
+    """What is read, for example config.lora; shown in the job status."""
+    expected: dict[str, Any]
+    """Dotted paths and the values the node should hold, secrets as fingerprints."""
+    attempt: Callable[[], Awaitable[ReadbackAttempt]]
+    delay_seconds: float
+    attempts: int
+    spacing_seconds: float
+    timeout_seconds: int
+    principal: str | None
+
+
 @dataclass
 class _Job:
     record: ProbeJobRecord
+    readback: ReadbackPlan | None = None
     cancel_reason: str | None = None
     # Open while the job waits for its turn to send; cancelling it stops the wait.
     waiting: anyio.CancelScope | None = None
@@ -167,6 +218,7 @@ class ProbeJobService:
         self._audit = audit
         self._clock = clock
         self._running: dict[str, _Job] = {}
+        self._readbacks: dict[str, _Job] = {}
         # Held from the check for a running job until the new one is registered.
         self._starting = anyio.Lock()
         self._send, self._receive = anyio.create_memory_object_stream[_Job](JOB_BUFFER)
@@ -186,6 +238,28 @@ class ProbeJobService:
         job = self._running.get(gateway_id)
         if job is not None:
             job.cancel("the gateway was removed")
+        for readback in list(self._readbacks.values()):
+            if readback.record.gateway_id == gateway_id:
+                readback.cancel("the gateway was removed")
+
+    async def start_readback(self, plan: ReadbackPlan) -> str:
+        """Start a read-back job and return its id; the caller audits the write it follows."""
+        record = ProbeJobRecord(
+            id=secrets.token_hex(6),
+            gateway_id=plan.gateway,
+            operation="remote_readback",
+            timeout_seconds=plan.timeout_seconds,
+            nodes=[{"num": plan.node_num, "id": plan.node_id, "name": plan.node_name}],
+            state="running",
+            principal=plan.principal,
+            created_at=int(self._clock()),
+            readback={"reads": plan.reads, "expected": plan.expected},
+        )
+        await self._database.run(lambda conn: insert_probe_job(conn, record))
+        job = _Job(record, readback=plan)
+        self._readbacks[record.id] = job
+        self._send.send_nowait(job)
+        return record.id
 
     # --- tools ---------------------------------------------------------------
 
@@ -280,7 +354,9 @@ class ProbeJobService:
         return ProbeJobList(jobs=jobs)
 
     async def cancel(self, job_id: str, *, principal: str | None = None) -> ProbeCancelResult:
-        job = next((j for j in self._running.values() if j.record.id == job_id), None)
+        job = self._readbacks.get(job_id) or next(
+            (j for j in self._running.values() if j.record.id == job_id), None
+        )
         if job is None:
             record = await self._database.run(lambda conn: get_probe_job(conn, job_id))
             if record is None:
@@ -382,7 +458,11 @@ class ProbeJobService:
         record = job.record
         state: JobState = "done"
         try:
-            for target in record.nodes:
+            if job.readback is not None:
+                await self._read_back(job, job.readback)
+                if job.cancel_reason is not None:
+                    state = "cancelled"
+            for target in record.nodes if job.readback is None else ():
                 if job.cancel_reason is not None:
                     state = "cancelled"
                     break
@@ -410,7 +490,43 @@ class ProbeJobService:
                 finally:
                     if self._running.get(record.gateway_id) is job:
                         del self._running[record.gateway_id]
+                    self._readbacks.pop(record.id, None)
                     job.finished.set()
+
+    async def _read_back(self, job: _Job, plan: ReadbackPlan) -> None:
+        record = job.record
+        for number in range(plan.attempts):
+            attempt: ReadbackAttempt | None = None
+            with anyio.CancelScope() as scope:
+                job.waiting = scope
+                await anyio.sleep(plan.delay_seconds if number == 0 else plan.spacing_seconds)
+                attempt = await plan.attempt()
+            job.waiting = None
+            if attempt is None or job.cancel_reason is not None:
+                return
+            await self._database.run(
+                lambda conn, a=attempt: insert_probe(
+                    conn,
+                    ProbeRecord(
+                        gateway_id=record.gateway_id,
+                        node_num=plan.node_num,
+                        node_id=plan.node_id,
+                        operation=record.operation,
+                        job_id=record.id,
+                        principal=record.principal,
+                        sent_at=a.sent_at,
+                        finished_at=int(self._clock()),
+                        outcome=a.outcome,
+                        error_reason=a.error_reason,
+                        elapsed_seconds=a.elapsed_seconds,
+                        result=None
+                        if a.verified is None
+                        else {"verified": a.verified, "mismatched_fields": a.mismatched_fields},
+                    ),
+                )
+            )
+            if attempt.outcome == "received" or attempt.final:
+                return
 
     async def _probe(self, job: _Job, target: dict[str, Any]) -> None:
         record = job.record
@@ -480,13 +596,20 @@ def _job_status(
     *,
     detail: Literal["compact", "full"] | None,
 ) -> ProbeJobStatus:
+    # A read-back job reads one node several times; its latest attempt counts.
     by_num = {p.node_num: p for p in probes}
+    tries: dict[int, int] = {}
+    for probe in probes:
+        tries[probe.node_num] = tries.get(probe.node_num, 0) + 1
+    readback = record.operation == "remote_readback"
     state = _state(record.state)
     counts = ProbeJobCounts()
     items: list[ProbeItem] = []
     for target in record.nodes:
         probe = by_num.get(int(target["num"]))
         item = _item(target, probe, state, full=detail == "full")
+        if readback:
+            item.attempts = tries.get(int(target["num"]), 0)
         setattr(counts, item.outcome, getattr(counts, item.outcome) + 1)
         items.append(item)
     return ProbeJobStatus(
@@ -494,6 +617,7 @@ def _job_status(
         gateway=record.gateway_id,
         operation=record.operation,  # pyright: ignore[reportArgumentType]
         telemetry_type=record.telemetry_type,  # pyright: ignore[reportArgumentType]
+        readback=(record.readback or {}).get("reads"),
         state=state,
         detail=record.detail,
         created_at=_moment(record.created_at),
@@ -534,6 +658,8 @@ def _item(
         towards=hops("towards"),
         back=hops("back"),
         metrics=result.get("metrics") if full else None,
+        verified=result.get("verified"),
+        mismatched_fields=result.get("mismatched_fields"),
     )
 
 

@@ -94,7 +94,7 @@ class ChannelAdminService:
             current = copy_channels(interface)
             if not settings.name:
                 raise ToolFailure("invalid_argument", "a new channel needs a name")
-            _check_unique_name(current, settings.name, index=None)
+            check_unique_name(current, settings.name, index=None)
             slot = next((c for c in current if c.role == channel_pb2.Channel.DISABLED), None)
             if slot is None:
                 raise ToolFailure(
@@ -106,7 +106,7 @@ class ChannelAdminService:
             channel = updated[slot.index]
             channel.role = channel_pb2.Channel.SECONDARY
             channel.settings.CopyFrom(channel_pb2.ChannelSettings())
-            _apply_settings(channel, settings.model_copy(update={"psk": settings.psk or "random"}))
+            apply_settings(channel, settings.model_copy(update={"psk": settings.psk or "random"}))
             return current, updated
 
         return await self._change(
@@ -137,9 +137,9 @@ class ChannelAdminService:
             if settings.name is not None:
                 if channel.role == channel_pb2.Channel.SECONDARY and not settings.name:
                     raise ToolFailure("invalid_argument", "a secondary channel needs a name")
-                _check_unique_name(current, settings.name, index=index)
+                check_unique_name(current, settings.name, index=index)
             updated = copy_list(current)
-            _apply_settings(updated[index], settings)
+            apply_settings(updated[index], settings)
             return current, updated
 
         return await self._change(
@@ -267,7 +267,7 @@ class ChannelAdminService:
             summary = f"import channel URL into gateway '{gateway}' ({mode})"
             if skipped:
                 summary += f"; skipped existing or unnamed channels: {', '.join(skipped)}"
-            dangerous = mode == "replace" or bool(lora_changes) or _changes_key(changes)
+            dangerous = mode == "replace" or bool(lora_changes) or changes_key(changes)
             return OperationPlan(
                 summary=summary,
                 changes=changes + lora_changes,
@@ -327,7 +327,7 @@ class ChannelAdminService:
             current, updated = await call_gateway(self._caller, gateway, build)
             prepared["channels"] = updated
             changes = diff_channels(current, updated)
-            dangerous = always_dangerous or _changes_key(changes)
+            dangerous = always_dangerous or changes_key(changes)
             text = summary
             if dangerous and not always_dangerous:
                 text += (
@@ -348,7 +348,7 @@ class ChannelAdminService:
             risk=declared,
             gateway=gateway,
             parameters=arguments,
-            audit_parameters=_redact_psk(arguments),
+            audit_parameters=redact_psk(arguments),
             principal=principal,
             confirmation_code=confirmation_code,
             plan=plan,
@@ -507,7 +507,7 @@ def merge_radio_fields(target: Any, source: Any) -> None:
         setattr(target, name, getattr(source, name))
 
 
-def _apply_settings(channel: Any, settings: ChannelSettingsInput) -> None:
+def apply_settings(channel: Any, settings: ChannelSettingsInput) -> None:
     target = channel.settings
     if settings.name is not None:
         size = len(settings.name.encode())
@@ -539,7 +539,7 @@ def _enabled_channel(channels: list[Any], index: int) -> Any:
     return channels[index]
 
 
-def _check_unique_name(channels: list[Any], name: str, *, index: int | None) -> None:
+def check_unique_name(channels: list[Any], name: str, *, index: int | None) -> None:
     if not name:
         return
     for channel in channels:
@@ -553,7 +553,7 @@ def _check_unique_name(channels: list[Any], name: str, *, index: int | None) -> 
             )
 
 
-def _changes_key(changes: list[FieldChange]) -> bool:
+def changes_key(changes: list[FieldChange]) -> bool:
     # A disabled slot becoming a channel, or the reverse, does not affect other
     # channels; only name or key changes on a channel that stays enabled do.
     touched_roles = {_index_of(c.path) for c in changes if c.path.endswith(".role")}
@@ -573,7 +573,7 @@ def _lora_value(lora: Any, name: str) -> Any:
     return getattr(lora, name)
 
 
-def _redact_psk(arguments: dict[str, Any]) -> dict[str, Any]:
+def redact_psk(arguments: dict[str, Any]) -> dict[str, Any]:
     psk = arguments.get("psk")
     if isinstance(psk, str) and psk.lower().startswith("base64:"):
         return {**arguments, "psk": REDACTED}

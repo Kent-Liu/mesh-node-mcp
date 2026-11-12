@@ -17,6 +17,7 @@ from mesh_node_mcp.mcp.tools import (
     nodes,
     probes,
     remote,
+    remote_config,
     security,
     settings,
     validate_disabled_tools,
@@ -64,5 +65,6 @@ def create_mcp_server(services: Services, safety: SafetyConfig | None = None) ->
     backups.register(tools, services.backups)
     device.register(tools, services.device)
     remote.register(tools, services.remote)
+    remote_config.register(tools, services.remote_config)
     discovery.register(tools, services.discovery)
     return server

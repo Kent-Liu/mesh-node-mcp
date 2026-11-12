@@ -114,6 +114,9 @@ are not errors: the tools wait and report `waited_seconds`.
 | `remote_unreachable` | The command did not reach the remote node, for example no route or the retries ran out. | `traceroute` shows whether a route exists; retry later. | Later |
 | `remote_no_response` | The remote node did not answer a query within the wait. An answer within five minutes is still recorded and shows in `remote_node_list`. | Check `remote_node_list` later, or retry. | Later |
 | `remote_firmware_unsupported` | The remote node's firmware is older than 2.7.15 or unknown, so only queries are allowed. | Update the firmware on site. | No |
+| `remote_section_missing` | The remote node answered without the requested config section, usually because its firmware was built without that module. | Check the section name; nothing can be written to a module the firmware lacks. | No |
+| `remote_lockout` | The new `security.admin_key` list would not hold this gateway's public key, so the node would stop accepting its commands. | Keep the gateway's key (`remote_admin_key_info`) in the list. | No |
+| `leaves_gateway_radio` | The LoRa change would move the node to radio settings this gateway does not use, after which the gateway cannot reach it. | Only when the whole mesh moves: change the farthest nodes first and pass `leave_gateway_radio: true`. | No |
 
 ### Webhooks and chat
 

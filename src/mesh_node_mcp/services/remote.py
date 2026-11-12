@@ -56,7 +56,7 @@ from mesh_node_mcp.services.node_settings import (
     parse_contact_request,
     read_stored_user,
 )
-from mesh_node_mcp.services.nodes import resolve_node, snapshot_nodes
+from mesh_node_mcp.services.nodes import parse_node_id, resolve_node, snapshot_nodes
 from mesh_node_mcp.services.operations import OperationPlan, OperationResult, OperationRunner
 from mesh_node_mcp.services.protobuf import message_to_dict
 from mesh_node_mcp.services.remote_admin import (
@@ -303,7 +303,7 @@ class _Late:
 
 
 @dataclass(frozen=True, slots=True)
-class _SentCommand:
+class SentCommand:
     target: RemoteTarget
     answer: RemoteAnswer
     record: RemoteNodeRecord
@@ -314,7 +314,7 @@ class _SentCommand:
 
 
 @dataclass(frozen=True, slots=True)
-class _Queried:
+class Queried:
     target: RemoteTarget
     message: admin_pb2.AdminMessage
     warnings: list[str]
@@ -344,6 +344,10 @@ class RemoteService:
         self._now = now
         self._send_late, self._late = anyio.create_memory_object_stream[_Late](LATE_BUFFER)
 
+    @property
+    def sender(self) -> RemoteAdminSender:
+        return self._sender
+
     async def admin_key_info(self, gateway: str) -> RemoteAdminKeyInfo:
         return await call_gateway(self._caller, gateway, lambda i: read_key_info(i, gateway))
 
@@ -352,14 +356,14 @@ class RemoteService:
         parameters = {"node": node}
         started = self._clock()
         try:
-            target = await self._prepare(gateway, node)
+            target = await self.prepare(gateway, node)
             answer = await self._sender.request(
                 target,
                 admin_pb2.AdminMessage(get_device_metadata_request=True),
                 answer="get_device_metadata_response",
             )
         except ToolFailure as failure:
-            await self._record_failure(action, gateway, node, parameters, principal, failure)
+            await self.record_failure(action, gateway, node, parameters, principal, failure)
             raise
         record, became_trusted = await self._record_contact(target, answer, probe=True)
         if answer.state == "no_response":
@@ -414,8 +418,8 @@ class RemoteService:
     ) -> RemoteConfigResult:
         action = "remote_config_get"
         parameters = {"node": node, "section": section}
-        request, answer_field, prefix = _config_request(section)
-        queried = await self._query(action, gateway, node, parameters, principal, request)
+        request, answer_field, prefix = config_request(section)
+        queried = await self.query(action, gateway, node, parameters, principal, request)
         container = getattr(queried.message, answer_field)
         warnings = queried.warnings
         if container.HasField(section):
@@ -428,7 +432,7 @@ class RemoteService:
         sensitive = SENSITIVE_CONFIG_FIELDS if prefix == "config" else SENSITIVE_MODULE_FIELDS
         sections = {section: values}
         redacted = redact_sections(sections, sensitive, prefix=prefix)
-        await self._record_read(
+        await self.record_read(
             action, gateway, queried.target, parameters, principal, f"read {prefix}.{section}"
         )
         return RemoteConfigResult(
@@ -447,7 +451,7 @@ class RemoteService:
     ) -> ConnectionStatusResult:
         action = "remote_node_connection_status"
         parameters = {"node": node}
-        queried = await self._query(
+        queried = await self.query(
             action,
             gateway,
             node,
@@ -458,7 +462,7 @@ class RemoteService:
         interfaces, redacted = read_connection_status(
             queried.message.get_device_connection_status_response
         )
-        await self._record_read(
+        await self.record_read(
             action, gateway, queried.target, parameters, principal, "read connection status"
         )
         return ConnectionStatusResult(
@@ -496,9 +500,9 @@ class RemoteService:
                 sent_time.append(int(self._now()))
                 return admin_pb2.AdminMessage(set_time_only=sent_time[-1])
 
-            sent = await self._send_command(target, message)
-            self._watch_command(sent)
-            planned.warnings.extend(self._command_warnings(sent, shadow=False))
+            sent = await self.send_command(target, message)
+            self.watch_command(sent)
+            planned.warnings.extend(self.command_warnings(sent, shadow=False))
             return {
                 "remote_acknowledged": sent.acknowledged,
                 "time_sent": sent_time[-1],
@@ -565,11 +569,11 @@ class RemoteService:
                 message = admin_pb2.AdminMessage(set_favorite_node=favorite_num)
             else:
                 message = admin_pb2.AdminMessage(remove_favorite_node=favorite_num)
-            sent = await self._send_command(target, message)
+            sent = await self.send_command(target, message)
             written = await self._write_shadow(
                 sent, favorite_num, favorite, planned_target["previous"], principal
             )
-            planned.warnings.extend(self._command_warnings(sent, shadow=True))
+            planned.warnings.extend(self.command_warnings(sent, shadow=True))
             return {
                 "remote_acknowledged": sent.acknowledged,
                 "shadow_state": written.state,
@@ -633,7 +637,7 @@ class RemoteService:
             target: RemoteTarget = planned_target["target"]
             removed_num: int = planned_target["num"]
             previous: RemoteFavorite | None = planned_target["previous"]
-            sent = await self._send_command(
+            sent = await self.send_command(
                 target, admin_pb2.AdminMessage(remove_by_nodenum=removed_num)
             )
             detail: dict[str, Any] = {
@@ -645,8 +649,8 @@ class RemoteService:
                 written = await self._write_shadow(sent, removed_num, False, previous, principal)
                 detail["shadow_state"] = written.state
             else:
-                self._watch_command(sent)
-            planned.warnings.extend(self._command_warnings(sent, shadow="shadow_state" in detail))
+                self.watch_command(sent)
+            planned.warnings.extend(self.command_warnings(sent, shadow="shadow_state" in detail))
             return detail
 
         return await self._runner.run(
@@ -742,7 +746,7 @@ class RemoteService:
             target: RemoteTarget = planned_target["target"]
             contact: admin_pb2.SharedContact = planned_target["contact"]
             previous: RemoteFavorite | None = planned_target["previous"]
-            sent = await self._send_command(target, admin_pb2.AdminMessage(add_contact=contact))
+            sent = await self.send_command(target, admin_pb2.AdminMessage(add_contact=contact))
             detail: dict[str, Any] = {
                 "remote_acknowledged": sent.acknowledged,
                 "firmware_version": sent.record.firmware,
@@ -761,8 +765,8 @@ class RemoteService:
                 )
                 detail["shadow_state"] = written.state
             else:
-                self._watch_command(sent)
-            planned.warnings.extend(self._command_warnings(sent, shadow="shadow_state" in detail))
+                self.watch_command(sent)
+            planned.warnings.extend(self.command_warnings(sent, shadow="shadow_state" in detail))
             return detail
 
         return await self._runner.run(
@@ -852,11 +856,11 @@ class RemoteService:
 
         await self._database.run(settle)
 
-    async def _send_command(
+    async def send_command(
         self,
         target: RemoteTarget,
         message: admin_pb2.AdminMessage | Callable[[], admin_pb2.AdminMessage],
-    ) -> _SentCommand:
+    ) -> SentCommand:
         """Send one admin command and raise unless it was sent and not refused.
 
         `message` can be a function building the command, called right before
@@ -874,7 +878,7 @@ class RemoteService:
         unacknowledged = answer.state == "failed" and answer.error_reason in UNACKNOWLEDGED_REASONS
         if answer.state == "rejected" or (answer.state == "failed" and not unacknowledged):
             raise _failure(answer, target, self._sender.command_wait_seconds)
-        return _SentCommand(
+        return SentCommand(
             target=target,
             answer=answer,
             record=record,
@@ -885,7 +889,7 @@ class RemoteService:
 
     async def _write_shadow(
         self,
-        sent: _SentCommand,
+        sent: SentCommand,
         favorite_num: int,
         is_favorite: bool,
         previous: RemoteFavorite | None,
@@ -916,13 +920,13 @@ class RemoteService:
             )
         return written
 
-    def _watch_command(self, sent: _SentCommand) -> None:
+    def watch_command(self, sent: SentCommand) -> None:
         if not sent.acknowledged and not sent.unacknowledged:
             self._watch(
                 _Late("command", sent.target, sent.answer.packet_id, sent.answer.sent_at, None)
             )
 
-    def _command_warnings(self, sent: _SentCommand, *, shadow: bool) -> list[str]:
+    def command_warnings(self, sent: SentCommand, *, shadow: bool) -> list[str]:
         warnings = []
         if sent.unacknowledged:
             warnings.append(MAX_RETRANSMIT_WARNING)
@@ -938,7 +942,7 @@ class RemoteService:
         except anyio.WouldBlock:
             logger.warning("not watching for a late answer from %s", late.target.id)
 
-    async def _prepare(self, gateway: str, node: str) -> RemoteTarget:
+    async def prepare(self, gateway: str, node: str) -> RemoteTarget:
         ensure_writable(lookup_status(self._statuses, gateway))
         return await self._sender.resolve(gateway, node)
 
@@ -1044,7 +1048,7 @@ class RemoteService:
                 )
             )
 
-    async def _query(
+    async def query(
         self,
         action: str,
         gateway: str,
@@ -1052,32 +1056,43 @@ class RemoteService:
         parameters: dict[str, Any],
         principal: str | None,
         request: admin_pb2.AdminMessage,
-    ) -> _Queried:
-        """Send one get request and return the node's answer, or raise and audit why not.
+    ) -> Queried:
+        """Send one get request and return the node's answer, or raise and audit why not."""
+        started = self._clock()
+        try:
+            target = await self.prepare(gateway, node)
+            message, warnings = await self.read(target, request)
+        except ToolFailure as failure:
+            await self.record_failure(action, gateway, node, parameters, principal, failure)
+            raise
+        return Queried(target, message, warnings, started)
+
+    async def read(
+        self,
+        target: RemoteTarget,
+        request: admin_pb2.AdminMessage,
+        *,
+        wait_for_airtime: bool = False,
+    ) -> tuple[admin_pb2.AdminMessage, list[str]]:
+        """Send one get request; return the answer and warnings, or raise why there is none.
 
         The answer field is the request's oneof field with _request replaced by
         _response. An answer arriving after the wait still updates the list of
-        manageable nodes.
+        manageable nodes. Nothing is audited here.
         """
         variant = request.WhichOneof("payload_variant") or ""
         answer_field = variant.removesuffix("_request") + "_response"
-        started = self._clock()
-        try:
-            target = await self._prepare(gateway, node)
-            answer = await self._sender.request(target, request, answer=answer_field)
-            record, became_trusted = await self._record_contact(target, answer)
-            if answer.state == "no_response":
-                self._watch(
-                    _Late("contact", target, answer.packet_id, answer.sent_at, answer_field)
-                )
-            if answer.state != "answered" or answer.message is None:
-                raise _failure(answer, target, self._sender.reply_timeout_seconds)
-        except ToolFailure as failure:
-            await self._record_failure(action, gateway, node, parameters, principal, failure)
-            raise
-        return _Queried(target, answer.message, _contact_warnings(record, became_trusted), started)
+        answer = await self._sender.request(
+            target, request, answer=answer_field, wait_for_airtime=wait_for_airtime
+        )
+        record, became_trusted = await self._record_contact(target, answer)
+        if answer.state == "no_response":
+            self._watch(_Late("contact", target, answer.packet_id, answer.sent_at, answer_field))
+        if answer.state != "answered" or answer.message is None:
+            raise _failure(answer, target, self._sender.reply_timeout_seconds)
+        return answer.message, _contact_warnings(record, became_trusted)
 
-    async def _record_read(
+    async def record_read(
         self,
         action: str,
         gateway: str,
@@ -1096,7 +1111,7 @@ class RemoteService:
             detail=detail,
         )
 
-    async def _record_failure(
+    async def record_failure(
         self,
         action: str,
         gateway: str,
@@ -1160,15 +1175,11 @@ def read_gateway_key(interface: MeshInterfaceLike) -> tuple[int, str | None]:
 def resolve_favorite(interface: MeshInterfaceLike, ref: str) -> tuple[int, str]:
     """Find the node to (un)favorite; a !id the gateway has never heard is accepted as is."""
     nodes, _ = snapshot_nodes(interface)
-    text = ref.strip()
     try:
-        raw = resolve_node(nodes, text)
+        raw = resolve_node(nodes, ref)
     except ToolFailure:
-        if text.startswith("!") and len(text) == 9:
-            try:
-                return int(text[1:], 16), text.lower()
-            except ValueError:
-                pass
+        if (num := parse_node_id(ref)) is not None:
+            return num, f"!{num:08x}"
         raise
     num = int(raw["num"])
     return num, (raw.get("user") or {}).get("id") or f"!{num:08x}"
@@ -1234,7 +1245,7 @@ def _enum_name(enum_type: Any, value: int) -> str:
         return str(value)
 
 
-def _config_request(section: str) -> tuple[admin_pb2.AdminMessage, str, str]:
+def config_request(section: str) -> tuple[admin_pb2.AdminMessage, str, str]:
     """The get request for a section, its answer field and the section's prefix."""
     if section in CONFIG_TYPES:
         return (

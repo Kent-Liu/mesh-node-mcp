@@ -158,6 +158,18 @@ TLS 的反向代理連線，不要把 8080 port 直接開放到網際網路。
 | `remote_node_set_time` | write | 以服務的時鐘校正遠端節點時間 |
 | `remote_node_connection_status` | write | 遠端節點的 Wi-Fi、乙太網路、藍牙、序列埠連線狀態 |
 | `remote_favorite_list` | read | 服務記錄的遠端節點最愛清單（影子清單） |
+| `remote_config_set` | dangerous | 變更遠端節點的 config 或 module config 區段；無線電、電源、角色、管理權限的變更需確認 |
+| `remote_node_get_owner` | write | 讀取遠端節點的 owner 名稱與旗標 |
+| `remote_node_set_owner` | write | 設定遠端節點的 owner 名稱 |
+| `remote_position_set_fixed` | write | 設定遠端節點的固定座標 |
+| `remote_position_clear_fixed` | write | 清除遠端節點的固定座標 |
+| `remote_node_set_ignored` | write | 在遠端節點忽略或取消忽略某個節點 |
+| `remote_channel_list` | write | 列出遠端節點的 channel，每個 channel 一個請求 |
+| `remote_channel_add` | write | 在遠端節點新增 secondary channel |
+| `remote_channel_set` | dangerous | 變更遠端節點的 channel；改名稱或金鑰需確認 |
+| `remote_channel_delete` | dangerous | 刪除遠端節點的 secondary channel，後面的 channel 不前移 |
+| `remote_security_regenerate_keys` | dangerous | 讓遠端節點產生新的金鑰對，之後閘道節點重新學到新公鑰 |
+| `remote_device_reboot` | dangerous | 重新啟動遠端節點，並確認它回到 mesh |
 | `discovery_serial_ports` | read | 列出序列埠並標示疑似 Meshtastic 的裝置 |
 | `discovery_serial_probe` | write | 識別序列埠上的節點 |
 | `discovery_network_scan` | write | 掃描私有 IPv4 網段上 TCP 4403 的節點 |

@@ -14,6 +14,7 @@ from mesh_node_mcp.mcp.tools import (
     nodes,
     probes,
     remote,
+    remote_config,
     security,
     settings,
     watch,
@@ -38,6 +39,7 @@ ALL_SPECS: tuple[ToolSpec, ...] = (
     *backups.SPECS,
     *device.SPECS,
     *remote.SPECS,
+    *remote_config.SPECS,
     *discovery.SPECS,
 )
 

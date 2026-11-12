@@ -38,6 +38,7 @@ from mesh_node_mcp.services.probes import ProbeJobService
 from mesh_node_mcp.services.registry import Services
 from mesh_node_mcp.services.remote import RemoteService
 from mesh_node_mcp.services.remote_admin import RemoteAdminSender
+from mesh_node_mcp.services.remote_config import RemoteConfigService
 from mesh_node_mcp.services.responses import ResponseTracker
 from mesh_node_mcp.services.security_keys import SecurityKeyService
 from mesh_node_mcp.services.watch import SampleRecorder, WatchService, WatchSet
@@ -157,6 +158,9 @@ async def serve(config: AppConfig) -> None:
         webhooks=webhooks,
         chat=chat,
         remote=remote,
+        remote_config=RemoteConfigService(
+            manager, remote, runner, admin, diagnostics, probes, audit
+        ),
     )
     await services.gateway_admin.restore()
     await services.watch.restore()

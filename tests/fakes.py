@@ -59,6 +59,7 @@ from mesh_node_mcp.services.probes import ProbeJobService
 from mesh_node_mcp.services.registry import Services
 from mesh_node_mcp.services.remote import RemoteService
 from mesh_node_mcp.services.remote_admin import RemoteAdminSender
+from mesh_node_mcp.services.remote_config import RemoteConfigService
 from mesh_node_mcp.services.responses import TOPIC_ROUTING, ResponseTracker
 from mesh_node_mcp.services.security_keys import SecurityKeyService, derive_public_key
 from mesh_node_mcp.services.watch import WatchService, WatchSet
@@ -538,6 +539,9 @@ def answer_admin(
     """Make the fake node answer admin messages the way the firmware does."""
 
     def on_send(packet_id: int, call: dict[str, Any]) -> None:
+        if call.get("portNum") == portnums_pb2.PortNum.NODEINFO_APP:
+            _answer_nodeinfo(iface, tracker, gateway_id, packet_id, call)
+            return
         if call.get("portNum") != portnums_pb2.PortNum.ADMIN_APP or silent:
             return
         if call["destinationId"] != iface.myInfo.my_node_num:
@@ -565,6 +569,25 @@ def answer_admin(
     iface.on_send = on_send
 
 
+def _answer_nodeinfo(
+    iface: FakeInterface,
+    tracker: ResponseTracker,
+    gateway_id: str,
+    packet_id: int,
+    call: dict[str, Any],
+) -> None:
+    remote = iface.remotes.get(int(call["destinationId"]))
+    if remote is None or not remote.reachable or remote.silent:
+        return
+    user = json_format.MessageToDict(remote.owner)
+    # The SDK copies every NodeInfo into its NodeDB before publishing it.
+    entry = iface.nodesByNum.setdefault(remote.num, {"num": remote.num})
+    entry["user"] = dict(user)
+    iface.nodes[user["id"]] = entry
+    packet = {"from": remote.num, "decoded": {"requestId": packet_id, "user": user}}
+    tracker.on_event(MeshEvent(gateway_id, "meshtastic.receive.user", {"packet": packet}))
+
+
 class ManualClock:
     """A monotonic clock the test moves forward by hand."""
 
@@ -579,6 +602,8 @@ class ManualClock:
 
 
 REMOTE_PUBLIC_KEY = bytes(range(64, 96))
+# The key pair a remote node makes when told to generate a new one.
+REGENERATED_PUBLIC_KEY = bytes(range(96, 128))
 
 
 class FakeRemoteNode:
@@ -609,9 +634,25 @@ class FakeRemoteNode:
             hasPKC=True,
         )
         self.config = build_local_config()
+        self.config.security.public_key = REMOTE_PUBLIC_KEY
+        self.config.security.admin_key.extend(self.admin_keys)
         self.module_config = build_module_config()
+        self.owner = mesh_pb2.User(
+            id=f"!{num:08x}",
+            long_name="Hill Site",
+            short_name="Hill",
+            hw_model=mesh_pb2.HardwareModel.HELTEC_V3,
+            public_key=REMOTE_PUBLIC_KEY,
+        )
+        self.channels = build_channels()
         self.nodedb = set(nodedb or ())
         self.favorites: set[int] = set()
+        self.ignored: set[int] = set()
+        self.fixed_position: mesh_pb2.Position | None = None
+        self.reboots: list[int] = []
+        # True: settings commands pass the checks but change nothing, as when the
+        # firmware rejects a value without telling anyone.
+        self.drops_settings = False
         self.contacts: dict[int, admin_pb2.SharedContact] = {}
         self.clock_set_to: int | None = None
         # True: nothing comes back from the node, as when its refusal is sent on a
@@ -673,8 +714,16 @@ class FakeRemoteNode:
             )
         elif variant == "get_device_connection_status_request":
             response.get_device_connection_status_response.CopyFrom(build_connection_status())
+        elif variant == "get_owner_request":
+            response.get_owner_response.CopyFrom(self.owner)
+        elif variant == "get_channel_request":
+            response.get_channel_response.CopyFrom(self.channels[message.get_channel_request - 1])
         elif variant == "set_time_only":
             self.clock_set_to = message.set_time_only
+            return "NONE", None
+        elif variant in _SETTINGS_COMMANDS:
+            if not self.drops_settings:
+                self._apply_setting(message, variant)
             return "NONE", None
         elif variant == "set_favorite_node":
             if message.set_favorite_node in self.nodedb:
@@ -701,6 +750,50 @@ class FakeRemoteNode:
         self._set_passkey(response)
         return "NONE", response
 
+    def _apply_setting(self, message: admin_pb2.AdminMessage, variant: str) -> None:
+        if variant == "set_config":
+            section = message.set_config.WhichOneof("payload_variant") or ""
+            getattr(self.config, section).CopyFrom(getattr(message.set_config, section))
+            security = self.config.security
+            if section == "security":
+                self.admin_keys = [bytes(key) for key in security.admin_key]
+                # AdminModule makes a new pair when the private key is not 32 bytes.
+                if len(security.private_key) != 32:
+                    security.private_key = bytes(range(128, 160))
+                    security.public_key = REGENERATED_PUBLIC_KEY
+                    self.owner.public_key = REGENERATED_PUBLIC_KEY
+        elif variant == "set_module_config":
+            section = message.set_module_config.WhichOneof("payload_variant") or ""
+            getattr(self.module_config, section).CopyFrom(
+                getattr(message.set_module_config, section)
+            )
+        elif variant == "set_owner":
+            owner = message.set_owner
+            if owner.long_name:
+                self.owner.long_name = owner.long_name
+            if owner.short_name:
+                self.owner.short_name = owner.short_name
+            self.owner.is_licensed = owner.is_licensed
+            if owner.HasField("is_unmessagable"):
+                self.owner.is_unmessagable = owner.is_unmessagable
+            self.drop_session()
+        elif variant == "set_fixed_position":
+            self.fixed_position = message.set_fixed_position
+            self.config.position.fixed_position = True
+        elif variant == "remove_fixed_position":
+            self.fixed_position = None
+            self.config.position.fixed_position = False
+        elif variant == "set_ignored_node":
+            if message.set_ignored_node in self.nodedb:
+                self.ignored.add(message.set_ignored_node)
+        elif variant == "remove_ignored_node":
+            self.ignored.discard(message.remove_ignored_node)
+        elif variant == "set_channel":
+            self.channels[message.set_channel.index].CopyFrom(message.set_channel)
+        elif variant == "reboot_seconds":
+            self.reboots.append(message.reboot_seconds)
+            self.drop_session()
+
     def _set_passkey(self, response: admin_pb2.AdminMessage) -> None:
         now = self.clock()
         if self._session_time is None or now > self._session_time + 150:
@@ -715,6 +808,21 @@ class FakeRemoteNode:
             and self._session_time + 300 > self.clock()
             and passkey == self._passkey
         )
+
+
+_SETTINGS_COMMANDS = frozenset(
+    {
+        "set_config",
+        "set_module_config",
+        "set_owner",
+        "set_fixed_position",
+        "remove_fixed_position",
+        "set_ignored_node",
+        "remove_ignored_node",
+        "set_channel",
+        "reboot_seconds",
+    }
+)
 
 
 def add_remote(iface: FakeInterface, remote: FakeRemoteNode, *, name: str) -> None:
@@ -890,6 +998,23 @@ def make_fixture(
     webhooks = make_webhook_service(caller, statuses, fixture.database)
     chat = ChatService(caller, source, fixture.database, fixture.service, webhooks)
     webhooks.attach_chats(chat)
+    probes = ProbeJobService(
+        caller, source, fixture.database, fixture.diagnostics, AuditLog(fixture.database)
+    )
+    remote = RemoteService(
+        caller,
+        source,
+        RemoteAdminSender(
+            caller,
+            fixture.acks,
+            fixture.limiter,
+            reply_timeout_seconds=1.0,
+            command_wait_seconds=1.0,
+        ),
+        fixture.runner,
+        fixture.database,
+        AuditLog(fixture.database),
+    )
     services = Services(
         gateways=GatewayService(source),
         gateway_admin=GatewayAdminService(
@@ -917,25 +1042,19 @@ def make_fixture(
         device=DeviceActionService(caller, source, fixture.runner, fixture.admin),
         messages=fixture.service,
         diagnostics=fixture.diagnostics,
-        probes=ProbeJobService(
-            caller, source, fixture.database, fixture.diagnostics, AuditLog(fixture.database)
-        ),
+        probes=probes,
         discovery=DiscoveryService(DiscoveryConfig(), source, AuditLog(fixture.database)),
         watch=watch,
         webhooks=webhooks,
         chat=chat,
-        remote=RemoteService(
+        remote=remote,
+        remote_config=RemoteConfigService(
             caller,
-            source,
-            RemoteAdminSender(
-                caller,
-                fixture.acks,
-                fixture.limiter,
-                reply_timeout_seconds=1.0,
-                command_wait_seconds=1.0,
-            ),
+            remote,
             fixture.runner,
-            fixture.database,
+            fixture.admin,
+            fixture.diagnostics,
+            probes,
             AuditLog(fixture.database),
         ),
     )

@@ -463,6 +463,14 @@ def resolve_node(nodes: dict[str, dict[str, Any]], ref: str) -> dict[str, Any]:
     )
 
 
+def parse_node_id(ref: str) -> int | None:
+    """The node number in a !id such as !a1b2c3d4, for nodes the NodeDB may not hold."""
+    text = ref.strip()
+    if text.startswith("!") and (match := _HEX_ID.match(text)) is not None:
+        return int(match.group(1), 16)
+    return None
+
+
 def node_detail(raw: dict[str, Any], own_num: int, heard: HeardPacket | None = None) -> NodeDetail:
     num = int(raw.get("num", 0))
     user = raw.get("user") or {}

@@ -410,7 +410,7 @@ class NodeSettingsService:
             message = admin_pb2.AdminMessage(remove_by_nodenum=target["num"])
 
             def refresh(interface: MeshInterfaceLike) -> None:
-                _drop_entry(interface, target["num"])
+                drop_entry(interface, target["num"])
 
             report = await self._admin.send(gateway, [message], after=refresh)
             return report.as_detail()
@@ -637,7 +637,7 @@ def _entry_by_num(interface: MeshInterfaceLike, num: int) -> dict[str, Any] | No
     return None
 
 
-def _drop_entry(interface: MeshInterfaceLike, num: int) -> None:
+def drop_entry(interface: MeshInterfaceLike, num: int) -> None:
     for source in (getattr(interface, "nodesByNum", None), getattr(interface, "nodes", None)):
         if source is None:
             continue

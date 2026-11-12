@@ -32,7 +32,12 @@ from mesh_node_mcp.services.access import (
 )
 from mesh_node_mcp.services.audit import AuditLog
 from mesh_node_mcp.services.node_settings import read_stored_user
-from mesh_node_mcp.services.nodes import resolve_node, snake_keys, snapshot_nodes
+from mesh_node_mcp.services.nodes import (
+    parse_node_id,
+    resolve_node,
+    snake_keys,
+    snapshot_nodes,
+)
 from mesh_node_mcp.services.pacing import FirmwarePacer, PacedKind
 from mesh_node_mcp.services.responses import BROADCAST_NUM, ResponseOutcome, ResponseTracker
 from mesh_node_mcp.storage.database import Database
@@ -224,6 +229,8 @@ class _Request:
     answer_key: str
     """Key of the answer in the SDK's decoded packet."""
     send: Callable[[MeshInterfaceLike, _Target], int]
+    unknown_ok: bool = False
+    """Accept a !id missing from the gateway's NodeDB; the request then goes out on channel 0."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -437,6 +444,7 @@ class DiagnosticsService:
             topic=TOPIC_USER,
             answer_key="user",
             send=send_nodeinfo_request,
+            unknown_ok=True,
         )
         exchange = await self._exchange(
             request, gateway, node, parameters, principal, None, timeout_seconds
@@ -579,7 +587,9 @@ class DiagnosticsService:
     ) -> _Sent:
         try:
             ensure_writable(lookup_status(self._statuses, gateway))
-            target = await call_gateway(self._caller, gateway, lambda i: plan_target(i, node))
+            target = await call_gateway(
+                self._caller, gateway, lambda i: plan_target(i, node, unknown_ok=request.unknown_ok)
+            )
             async with self._pacer.turn(gateway, request.paced) as turn:
                 await self._acquire_airtime(gateway, wait=job is not None)
                 if job is not None:
@@ -665,9 +675,16 @@ def _parameters(job: JobContext | None, **values: Any) -> dict[str, Any]:
     return values if job is None else {**values, "job_id": job.job_id}
 
 
-def plan_target(interface: MeshInterfaceLike, ref: str) -> _Target:
+def plan_target(interface: MeshInterfaceLike, ref: str, *, unknown_ok: bool = False) -> _Target:
     nodes, own_num = snapshot_nodes(interface)
-    raw = resolve_node(nodes, ref)
+    raw: dict[str, Any]
+    try:
+        raw = resolve_node(nodes, ref)
+    except ToolFailure:
+        num = parse_node_id(ref) if unknown_ok else None
+        if num is None:
+            raise
+        raw = {"num": num}
     num = int(raw["num"])
     if num == own_num:
         raise ToolFailure(

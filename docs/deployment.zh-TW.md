@@ -155,6 +155,18 @@ WSL 發行版內執行 Docker Engine，之後比照 Linux 設定。
 閘道節點也可能回報 `MAX_RETRANSMIT`，但指令可能已經執行，結果中會註明。因為要先取得
 session passkey，一個指令可能需要兩個請求。
 
+遠端設定的寫入（`remote_config_set`，以及 owner、固定座標、channel、金鑰、重新開機
+等工具）會先讀取目前值，因為韌體每次寫入都以整個區段取代，寫入後再讀回確認。所以
+一次呼叫可能包含讀取、passkey 請求、指令等待與讀回，預設值下約 210 秒，MCP client
+的工具逾時請設得比這更長。會讓節點重新開機的變更在送出指令後就回傳，之後由背景
+讀回工作確認，可用 `probe_status` 查看。`remote_channel_list` 與 `remote_channel_add`
+每個 channel 各要一個請求，中間會等速率限制，所以花的時間更長。
+
+無法經 mesh 補救的遠端變更一律拒絕：admin key 清單不含閘道節點的公鑰、忽略閘道
+節點、刪除 primary channel、透過 `remote_config_set` 設定金鑰。會讓節點離開閘道節點
+所在無線電頻道的 LoRa 設定，除非呼叫時帶 `leave_gateway_radio: true`，否則也會拒絕；
+整個 mesh 換設定時，由最遠的節點開始，閘道節點最後換。
+
 - 遠端節點接受閘道節點的金鑰後，韌體會在該節點上把閘道節點設為最愛（角色為
   `CLIENT_BASE` 時除外）。
 - 無法向遠端節點讀取最愛清單。`remote_favorite_list` 顯示的是影子清單：該節點曾直連
@@ -162,7 +174,7 @@ session passkey，一個指令可能需要兩個請求。
   `remote_node_remove`、`remote_node_add` 所做的變更。在手機 App 上做的變更不會反映。
 - 變更閘道節點的金鑰對後，所有存著舊公鑰的節點都不再接受遠端管理，
   `remote_node_list` 也會針對新金鑰重新開始。
-- 若不想讓 Agent 做遠端管理，把十個 `remote_*` 工具列入 `safety.disabled_tools`。
+- 若不想讓 Agent 做遠端管理，把二十二個 `remote_*` 工具列入 `safety.disabled_tools`。
 
 ## 長期觀察節點
 

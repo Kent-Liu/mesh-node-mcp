@@ -328,8 +328,12 @@ MCP 2026-07-28 協定版本改為無狀態設計，對本專案有以下影響�
 - 讀取、合併、寫入：寫入前以 get 請求讀取目前值（`remote_config_get` 的流程，但服務內部保留未遮蔽的值），以此為底合併指定的欄位並計算差異，沒有變更時回 `no_change`、不發送。get 的回覆附有新的 passkey，所以讀取同時取得寫入所需的 passkey。預覽中的秘密欄位遮蔽。需確認的變更在帶確認碼的第二次呼叫時重新讀取，節點的值在兩次呼叫之間改變時確認碼不符，與本機相同。
 - security 區段寫入一律帶回讀到的私鑰，否則節點會產生新的金鑰對；私鑰只存在服務的記憶體中，不進結果、預覽、稽核與資料庫。
 - 每個指令單獨送出，不使用編輯交易（5-9）。channel 刪除只把該位置設為 `DISABLED`，後面的 channel 不前移，避免多個指令中途失敗時留下一半的變更；與本機 `channel_delete` 不同，結果中註明。
+- channel 一次只能讀一個（`get_channel_request` 帶 index + 1）。`remote_channel_list` 預設依序讀 8 個，可用 `index` 只讀一個；第一個之後的讀取失敗時回傳已讀到的部分，其餘列在 `unread`。`remote_channel_add` 先讀完 8 個以找出第一個空位並檢查名稱重複，且必須指定 `psk`：結果不顯示金鑰，隨機金鑰在遠端節點上等於沒有其他節點知道。
+- 一次呼叫中要送多個請求（channel 讀取、讀回）時，遇到速率限制改為等待，不回 `rate_limited`；背景讀回也一樣。
 - 讀回確認：依上述韌體規則預估這次寫入是否使節點重新開機，結果以 `expect_restart` 標示。不重新開機的寫入在指令等待（`command_wait_seconds`）後立即以 get 請求讀回並逐欄比對，結果的 `verified` 為是否一致（讀不到時為 null）並列出不一致的欄位。會重新開機的寫入不在呼叫中等待，結果附上 `readback_job_id`：背景工作在送出後 60 秒開始讀回，最多 3 次、間隔 30 秒，結果寫入 `probes`，以 `probe_status` 查詢。
-- 讀回工作存於 `probe_jobs`（`operation` 為 `remote_readback`），新增欄位保存要讀的區段與預期值（資料庫 V12）；秘密欄位只保存 SHA-256 雜湊供比對，不保存原值。`probe_start` 不接受這種工作，`probe_cancel` 可以取消。服務重新啟動時與其他工作一樣標為 `interrupted`。
+- 讀回工作存於 `probe_jobs`（`operation` 為 `remote_readback`），新增欄位保存要讀的區段與預期值（資料庫 V12）；秘密欄位只保存 SHA-256 雜湊供比對，不保存原值。`probe_start` 不接受這種工作，`probe_cancel` 可以取消。讀回工作不佔用閘道節點「同時一個批次工作」的名額。節點收到答覆或錯誤是拒絕（`remote_not_trusted`、`node_rejected`）時停止，否則讀滿 3 次。服務重新啟動時與其他工作一樣標為 `interrupted`。
+- 預估會重新開機的寫入送出後，服務丟棄該節點的 session passkey，下一個指令重新取得。
+- 只比對這次變更的欄位（channel 則是整個 channel，因為 `set_channel` 以整個 channel 取代）；沒變更的欄位節點自行調整不算不一致。
 - 單次呼叫最長約為讀取（`reply_timeout_seconds`）、指令等待、讀回（`reply_timeout_seconds`）之和，預設約 210 秒；部署文件提醒 MCP client 的工具逾時。
 
 防護（遠端設錯通常要到現場修復）：
@@ -368,8 +372,8 @@ SQLite 資料庫位於 `/data/mesh-node-mcp.db`（WAL 模式）。服務共用�
 | `watch_list` | 各閘道節點的監看名單（W-1），含節點最後已知的名稱（W-7） |
 | `node_samples` | 監看節點的封包樣本（W-2），依保留天數定期清除 |
 | `arrival_buckets` | 每個閘道節點、每個節點、每 10 分鐘一格的收包次數，分無線電與 MQTT 兩種路徑；依 `storage.arrival_retention_days` 定期清除 |
-| `probe_jobs` | 批次探測工作（C-7）：目標節點、狀態與起訖時間 |
-| `probes` | 每次 traceroute 與 telemetry 請求的結果，含沒有回應的嘗試；與已結束的工作一起依 `storage.probe_retention_days` 定期清除 |
+| `probe_jobs` | 批次探測工作（C-7）與遠端寫入後的讀回工作（F-37）：目標節點、狀態、起訖時間，讀回工作另存要讀的項目與預期值（秘密欄位只存 SHA-256 雜湊） |
+| `probes` | 每次 traceroute、telemetry 等主動請求與遠端讀回的結果，含沒有回應的嘗試；與已結束的工作一起依 `storage.probe_retention_days` 定期清除 |
 | `webhook_endpoints` | 各 token 的 webhook 端點（E-1），含簽章金鑰、選填的 Authorization 值與最近一次派送結果 |
 | `webhook_subscriptions` | webhook 訂閱（E-4） |
 | `webhook_failures` | webhook 派送失敗紀錄（E-9），依保留天數定期清除 |
@@ -618,7 +622,7 @@ logging:
 │   │   ├── audit.py             # 稽核紀錄
 │   │   ├── diagnostics.py       # 主動請求：telemetry、traceroute、node info、位置、鄰居資訊
 │   │   ├── pacing.py            # 依韌體限制排定 traceroute、telemetry 與位置請求的送出間隔
-│   │   ├── probes.py            # 批次探測背景工作
+│   │   ├── probes.py            # 批次探測與遠端讀回的背景工作
 │   │   ├── discovery.py         # 探索結果、使用中檢查與稽核
 │   │   ├── responses.py         # 依 requestId 對應 ACK 與回應
 │   │   ├── operations.py        # 變更流程（唯讀、差異、確認、稽核）
@@ -671,6 +675,7 @@ logging:
 │           ├── settings.py
 │           ├── security.py
 │           ├── remote.py
+│           ├── remote_config.py
 │           ├── backups.py
 │           ├── channels.py
 │           └── device.py

@@ -733,6 +733,7 @@ class ProbeJobRecord:
     detail: str | None = None
     principal: str | None = None
     finished_at: int | None = None
+    readback: dict[str, Any] | None = None
 
 
 def insert_probe_job(conn: sqlite3.Connection, job: ProbeJobRecord) -> None:
@@ -740,8 +741,8 @@ def insert_probe_job(conn: sqlite3.Connection, job: ProbeJobRecord) -> None:
         """
         INSERT INTO probe_jobs (
             id, gateway_id, operation, telemetry_type, timeout_seconds, nodes, state,
-            detail, principal, created_at, finished_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            detail, principal, created_at, finished_at, readback
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             job.id,
@@ -755,6 +756,7 @@ def insert_probe_job(conn: sqlite3.Connection, job: ProbeJobRecord) -> None:
             job.principal,
             job.created_at,
             job.finished_at,
+            None if job.readback is None else json.dumps(job.readback),
         ),
     )
 
@@ -807,6 +809,7 @@ def _probe_job_from_row(row: sqlite3.Row) -> ProbeJobRecord:
         principal=row["principal"],
         created_at=int(row["created_at"]),
         finished_at=row["finished_at"],
+        readback=json.loads(row["readback"]) if row["readback"] else None,
     )
 
 

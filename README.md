@@ -170,6 +170,18 @@ risk of that call.
 | `remote_node_set_time` | write | Set a remote node's clock to the service's time |
 | `remote_node_connection_status` | write | A remote node's Wi-Fi, Ethernet, Bluetooth and serial link status |
 | `remote_favorite_list` | read | A remote node's favorites as recorded by the service (shadow list) |
+| `remote_config_set` | dangerous | Change a remote node's config or module config section; radio, power, role and admin changes need confirmation |
+| `remote_node_get_owner` | write | Read a remote node's owner names and flags |
+| `remote_node_set_owner` | write | Set a remote node's owner names |
+| `remote_position_set_fixed` | write | Give a remote node a fixed position |
+| `remote_position_clear_fixed` | write | Remove a remote node's fixed position |
+| `remote_node_set_ignored` | write | Ignore or stop ignoring a node on a remote node |
+| `remote_channel_list` | write | List a remote node's channels, one request per channel |
+| `remote_channel_add` | write | Add a secondary channel on a remote node |
+| `remote_channel_set` | dangerous | Change a remote node's channel; name or key changes need confirmation |
+| `remote_channel_delete` | dangerous | Delete a remote node's secondary channel, leaving later channels in place |
+| `remote_security_regenerate_keys` | dangerous | Have a remote node generate a new key pair; the gateway then learns the new key |
+| `remote_device_reboot` | dangerous | Restart a remote node and check that it comes back |
 | `discovery_serial_ports` | read | List serial ports and mark likely Meshtastic devices |
 | `discovery_serial_probe` | write | Identify the node on a serial port |
 | `discovery_network_scan` | write | Scan a private IPv4 range for nodes on TCP 4403 |

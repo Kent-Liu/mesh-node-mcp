@@ -41,6 +41,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
+import anyio
 from meshtastic.protobuf import admin_pb2, portnums_pb2
 
 from mesh_node_mcp.errors import ToolFailure
@@ -144,21 +145,25 @@ class RemoteAdminSender:
         message: admin_pb2.AdminMessage,
         *,
         answer: str | None = None,
+        wait_for_airtime: bool = False,
     ) -> RemoteAnswer:
         """Send one admin message to the remote node and wait for its answer.
 
         `answer` names the admin field a get request is answered with; without
         it the message is a command, which only a refusal answers, and the wait
         is command_wait_seconds. Commands carry the cached passkey; callers
-        make sure there is a current one (has_session).
+        make sure there is a current one (has_session). With wait_for_airtime
+        a full rate limit is waited out instead of failing, for calls that
+        send a series of requests and for background work.
         """
-        retry_after = self._limiter.try_acquire(target.gateway)
-        if retry_after is not None:
-            raise ToolFailure(
-                "rate_limited",
-                f"too many transmissions on gateway '{target.gateway}'",
-                hint=f"Retry in {retry_after:.0f} seconds.",
-            )
+        while (retry_after := self._limiter.try_acquire(target.gateway)) is not None:
+            if not wait_for_airtime:
+                raise ToolFailure(
+                    "rate_limited",
+                    f"too many transmissions on gateway '{target.gateway}'",
+                    hint=f"Retry in {retry_after:.0f} seconds.",
+                )
+            await anyio.sleep(retry_after)
         if answer is None:
             entry = self._passkeys.get((target.gateway, target.num))
             if entry is not None:

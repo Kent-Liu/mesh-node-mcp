@@ -87,6 +87,10 @@ The gateway's firmware keeps the first key it learned for a node and ignores a
 different one, so `differs` means encrypted direct messages to that node fail
 until the stored key is replaced (node_add, which needs confirmation).
 
+`node` may also be a !id the gateway has not stored, for example after
+node_remove; the request then goes out on the primary channel, and the answer
+puts the node back into the gateway's NodeDB with its current key.
+
 The node skips the request without replying when it sent its own user info in
 the last 5 minutes or its channel utilization is above 40%.
 

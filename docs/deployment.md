@@ -177,6 +177,23 @@ a direct neighbour of the gateway, the gateway may also report
 still have been carried out, and the result says so. A command can take two
 requests, since the session passkey is fetched first.
 
+Remote configuration writes (`remote_config_set`, the owner, position, channel,
+key and reboot tools) read the current values first, because the firmware
+replaces a whole section with each write, and read them back afterwards. One
+call can therefore take a read, a passkey request, the command wait and a
+read-back: about 210 seconds at the defaults, so set the MCP client's tool
+timeout above that. When the change restarts the node, the call returns after
+the command and a background read-back job follows; `probe_status` shows it.
+`remote_channel_list` and `remote_channel_add` read the channels one request
+each and wait out the rate limit between them, so they take longer still.
+
+Remote changes that cannot be undone over the mesh are refused: an admin key
+list without the gateway's key, ignoring the gateway, deleting the primary
+channel and setting keys through `remote_config_set`. LoRa settings that would
+take the node off the gateway's radio channel are refused unless the call says
+`leave_gateway_radio: true`; when the whole mesh changes settings, change the
+farthest nodes first and the gateway last.
+
 - Once a remote node accepts the gateway's key, the firmware marks the gateway
   as a favorite on that node, except in the `CLIENT_BASE` role.
 - Remote nodes cannot be asked for their favorites. `remote_favorite_list`
@@ -186,8 +203,8 @@ requests, since the session passkey is fetched first.
   Changes made in the phone app do not show up.
 - Changing the gateway's key pair ends remote administration on every node
   that holds the old key, and `remote_node_list` starts over for the new key.
-- To keep agents away from remote administration, list the ten `remote_*`
-  tools in `safety.disabled_tools`.
+- To keep agents away from remote administration, list the twenty-two
+  `remote_*` tools in `safety.disabled_tools`.
 
 ## Watching nodes over time
 

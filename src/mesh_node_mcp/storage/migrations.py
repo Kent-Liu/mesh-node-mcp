@@ -311,4 +311,24 @@ CREATE INDEX probes_by_job ON probes (job_id) WHERE job_id IS NOT NULL;
 CREATE INDEX probes_by_time ON probes (sent_at);
 """
 
-MIGRATIONS: tuple[str, ...] = (_V1, _V2, _V3, _V4, _V5, _V6, _V7, _V8, _V9, _V10, _V11)
+_V12 = """
+-- Read-back jobs after a remote write that restarts the node: what to read and
+-- the values expected there, as JSON. Secret values are kept only as SHA-256
+-- fingerprints.
+ALTER TABLE probe_jobs ADD COLUMN readback TEXT;
+"""
+
+MIGRATIONS: tuple[str, ...] = (
+    _V1,
+    _V2,
+    _V3,
+    _V4,
+    _V5,
+    _V6,
+    _V7,
+    _V8,
+    _V9,
+    _V10,
+    _V11,
+    _V12,
+)

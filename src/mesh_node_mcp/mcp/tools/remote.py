@@ -26,14 +26,14 @@ from mesh_node_mcp.services.remote import (
     RemoteService,
 )
 
-_REMOTE_NOTE = """\
+REMOTE_NOTE = """\
 Remote nodes are reached over LoRa: the gateway sends a PKI encrypted admin
 message, and the node only accepts it when the gateway's public key is one of
 its admin keys (remote_admin_key_info explains the setup). Answers over several
 hops often take 30 seconds or more; the service waits up to the configured
 reply timeout (90 seconds by default) per request and never resends."""
 
-_TRANSMIT_RISK = """\
+TRANSMIT_RISK = """\
 Risk: write. Transmits on the mesh and uses shared airtime; rate limited per
 gateway, refused on read-only gateways, and recorded in the audit log."""
 
@@ -52,9 +52,9 @@ it accepts this gateway's admin key and which firmware it runs. The result is
 kept in the list of manageable nodes (remote_node_list). Remote writes need
 firmware 2.7.15 or later; older nodes can only be queried.
 
-{_REMOTE_NOTE}
+{REMOTE_NOTE}
 
-{_TRANSMIT_RISK}
+{TRANSMIT_RISK}
 """
 
 REMOTE_NODE_LIST_DESCRIPTION = """\
@@ -78,9 +78,9 @@ Secrets (private key, Wi-Fi password, MQTT password) are replaced with
 '{REDACTED}' and listed in `redacted_fields`. Allowed on any firmware the
 node answers on.
 
-{_REMOTE_NOTE}
+{REMOTE_NOTE}
 
-{_TRANSMIT_RISK}
+{TRANSMIT_RISK}
 """
 
 REMOTE_NODE_SET_FAVORITE_DESCRIPTION = f"""\
@@ -98,9 +98,9 @@ default), then reports the command as sent with remote_acknowledged false and
 records it as unconfirmed. That is the normal outcome, not an error. A refusal
 within 5 minutes reverts the shadow list entry.
 
-{_REMOTE_NOTE}
+{REMOTE_NOTE}
 
-{_TRANSMIT_RISK}
+{TRANSMIT_RISK}
 """
 
 REMOTE_FAVORITE_LIST_DESCRIPTION = """\
@@ -115,7 +115,7 @@ phone app, are not reflected.
 Risk: read-only. Uses state already held by the service; nothing is sent on the mesh.
 """
 
-_COMMAND_NOTE = """\
+COMMAND_NOTE = """\
 Before the first command, and again once its session passkey is two minutes
 old, the service asks the node for its device metadata, so a call can take two
 round trips; it refuses nodes on firmware older than 2.7.15.
@@ -137,11 +137,11 @@ Remote NodeDBs cannot be read, so the command is always sent and nothing tells
 whether the node was there. A favorite in the shadow list (remote_favorite_list)
 is recorded as removed.
 
-{_COMMAND_NOTE}
+{COMMAND_NOTE}
 
-{_REMOTE_NOTE}
+{REMOTE_NOTE}
 
-{_TRANSMIT_RISK}
+{TRANSMIT_RISK}
 """
 
 REMOTE_NODE_ADD_DESCRIPTION = f"""\
@@ -159,11 +159,11 @@ with `ignored`, which drops the key). It silently ignores the command when it
 holds a manually verified key that differs, unless `manually_verified` is true.
 A wrong public key stays until the entry is removed with remote_node_remove.
 
-{_COMMAND_NOTE}
+{COMMAND_NOTE}
 
-{_REMOTE_NOTE}
+{REMOTE_NOTE}
 
-{_TRANSMIT_RISK}
+{TRANSMIT_RISK}
 """
 
 REMOTE_NODE_SET_TIME_DESCRIPTION = f"""\
@@ -176,11 +176,11 @@ The node takes the time unless its clock already has NTP or GPS quality and was
 set within the last 30 minutes, and never takes a time before its firmware
 build date; nothing tells which happened.
 
-{_COMMAND_NOTE}
+{COMMAND_NOTE}
 
-{_REMOTE_NOTE}
+{REMOTE_NOTE}
 
-{_TRANSMIT_RISK}
+{TRANSMIT_RISK}
 """
 
 REMOTE_NODE_CONNECTION_STATUS_DESCRIPTION = f"""\
@@ -190,9 +190,9 @@ connected to an MQTT or syslog server. Only interfaces the hardware has are
 listed. The Bluetooth pairing PIN is redacted. Allowed on any firmware the node
 answers on.
 
-{_REMOTE_NOTE}
+{REMOTE_NOTE}
 
-{_TRANSMIT_RISK}
+{TRANSMIT_RISK}
 """
 
 REMOTE_ADMIN_KEY_INFO = ToolSpec(

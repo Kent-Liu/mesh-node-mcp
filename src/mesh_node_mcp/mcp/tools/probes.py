@@ -60,6 +60,12 @@ hops_back count the links each way (back is null when the firmware did not
 report the return path) and weakest_snr_db is the lowest link SNR on the route.
 detail=full adds the routes hop by hop and the telemetry metrics. Times are UTC.
 
+Read-back jobs (operation remote_readback) are started by remote write tools
+whose change restarts the node, and are not counted against probe_start's one
+job per gateway. `readback` names what is read; the single result has attempts
+(reads sent so far, up to three), verified (whether the node holds the written
+values) and mismatched_fields.
+
 Every attempt, including those of the single-shot tools, is kept for
 storage.probe_retention_days; watch_list reports traceroute success per node
 from them.
@@ -68,9 +74,10 @@ Risk: read-only. Does not transmit on the mesh.
 """
 
 PROBE_CANCEL_DESCRIPTION = """\
-Stop a running probe job. Nodes not yet probed are reported as not_sent with
-error_reason cancelled. A request already sent is waited for, up to its
-timeout, so its answer is kept; the call returns once the job has stopped.
+Stop a running probe job, including a read-back job. Nodes not yet probed are
+reported as not_sent with error_reason cancelled. A request already sent is
+waited for, up to its timeout, so its answer is kept; the call returns once the
+job has stopped.
 Cancelling a job that already ended changes nothing and reports cancelled=false.
 
 Risk: write. Changes what the service does; recorded in the audit log. Does not
