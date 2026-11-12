@@ -212,7 +212,7 @@ MCP 2026-07-28 協定版本改為無狀態設計，對本專案有以下影響�
 |---|---|
 | `safety/policy.py` | 唯讀檢查與原因說明 |
 | `safety/rate_limit.py` | 以閘道節點為單位的 token bucket，限制會送上 mesh 的操作；參數格式錯誤等在發送前即被拒絕的請求不消耗額度 |
-| `safety/redaction.py` | 回傳前遮蔽私鑰、Wi-Fi 密碼、MQTT 密碼 |
+| `safety/redaction.py` | 回傳前遮蔽私鑰、Wi-Fi 密碼、MQTT 密碼、藍牙配對 PIN |
 
 ### 5-6 寫入閘道節點
 
@@ -223,6 +223,8 @@ MCP 2026-07-28 協定版本改為無狀態設計，對本專案有以下影響�
 - 節點接受後，同步更新 SDK 保存在記憶體中的設定、channel 與 NodeDB，使查詢工具立即反映變更；節點若已重新開機斷線則略過，重新連線時會重新讀取。
 - config 區段寫入時送出整個區段：以目前值為底合併指定欄位，未指定的欄位維持原值。
 - 設定 owner 時一併送出目前的 `is_licensed`，因為韌體每次都會以訊息中的值覆寫。
+- 校時（F-43，`node_set_time`）送出 `set_time_only`，值為服務時鐘的 Unix 秒數，風險為 `write`。韌體以 NTP 品質套用（`perhapsSetRTC`，2.7.26）：目前時鐘品質低於 NTP（未校時、裝置 RTC、從其他節點得知）時採用；已是 NTP 或 GPS 品質時，距上次校時超過 30 分鐘才採用；早於韌體建置時間的值一律忽略。忽略時沒有任何回覆，節點仍回 `NONE`，因此結果只表示節點已接受指令，並在說明中列出上述規則。
+- 連線狀態（F-44，`node_connection_status`）以 `get_device_connection_status_request` 查詢，風險為 `read`。回覆只包含節點硬體具備的介面（Wi-Fi、乙太網路、藍牙、序列埠）；藍牙配對 PIN 遮蔽後回傳。
 
 ### 5-7 金鑰對（F-36）
 
@@ -243,7 +245,7 @@ MCP 2026-07-28 協定版本改為無狀態設計，對本專案有以下影響�
 - 還原（`config_restore`，`dangerous`）：只接受同一顆節點的備份，避免把另一顆節點的身分與金鑰複製過來。先向節點讀取目前值，與備份逐項比較，只寫入不同的部分；秘密欄位在預覽中遮蔽，channel 金鑰只顯示種類。順序比照 CLI（owner、channel、罐頭訊息、鈴聲、固定座標、config、module config），多個指令包在同一個編輯交易中，節點只存檔、重開機一次。目前韌體沒有的區段不寫入，列在結果的 `not_restored`。
 - 確認碼綁定預覽的變更內容，節點在預覽與確認之間被改變時需重新預覽。
 
-### 5-9 遠端管理（F-26～F-29、F-33～F-35、F-39）
+### 5-9 遠端管理（F-26～F-29、F-33～F-35、F-39、F-45）
 
 遠端節點以獨立的 `remote_*` 工具管理，不在既有工具加上指定遠端節點的參數。既有工具讀取的是 SDK 保存的閘道節點副本，寫入後同步更新副本、多個指令包成交易，高風險欄位也依閘道節點的連線方式判定，這些前提對遠端節點都不成立；另外分開也讓營運者能以 `disabled_tools` 整組停用遠端管理。
 
@@ -272,6 +274,7 @@ MCP 2026-07-28 協定版本改為無狀態設計，對本專案有以下影響�
 - 逾時的請求交給背景工作繼續等，送出後 5 分鐘內到達的回覆仍更新可管理節點清單；最愛變更收到目標節點的拒絕時回復為變更前的項目，收到接受（會回覆的韌體）時改為「已接受」，閘道節點的 `MAX_RETRANSMIT` 不改變項目。
 - 可管理節點清單（`remote_nodes`）以閘道節點的 node num 與公鑰為鍵：信任是對閘道節點的金鑰對而言，閘道節點換金鑰後舊的信任狀態不再適用，清單只列出目前金鑰的項目，並回報其他金鑰留下的筆數。信任狀態：收到授權通過的回覆（包括 `ADMIN_BAD_SESSION_KEY`，passkey 檢查在授權之後）為 `trusted`；被拒絕授權為 `not_trusted`；尚未有結論為 `unknown`。送不到與逾時不改變信任狀態，只記錄為最後錯誤。
 - 遠端 NodeDB 的刪除與新增（`remote_node_remove`、`remote_node_add`）與最愛變更共用同一套送出流程（passkey、`ADMIN_BAD_SESSION_KEY` 重試一次、拒絕判斷、晚到回覆）。韌體規則同 5-10。因為無法讀取遠端 NodeDB，兩者都不預覽目前值、一律送出。刪除時拒絕目標節點自己與管理端閘道節點；新增時未指定的欄位取自管理端閘道節點自己 NodeDB 中該節點的紀錄。影子清單的處理：刪除原本記為最愛的節點時記為已移除；新增時依韌體規則記為最愛（`ignored` 或目標角色為 `CLIENT_BASE` 時不記）。
+- 遠端校時與連線狀態（F-45，`remote_node_set_time`、`remote_node_connection_status`）：校時與最愛變更共用同一套指令流程，韌體規則同 5-6，成功時同樣沒有回覆；連線狀態與 `remote_config_get` 共用 get 請求的流程（等待、晚到回覆、可管理節點清單），兩者風險皆為 `write`。
 - 影子清單（`remote_favorites`、`remote_favorite_snapshots`）屬於節點（node num），不屬於閘道節點。查詢時先以每個已連線閘道節點自身的 NodeDB 更新其快照（直連快照取代該節點先前所有項目），再加上之後經由服務的變更。信任狀態第一次變為 `trusted` 且已知目標角色不是 `CLIENT_BASE` 時，記錄一筆「推斷」的項目（管理端閘道節點），並在結果中提醒。
 
 ### 5-10 NodeDB 節點的新增與刪除（F-38）
@@ -330,9 +333,25 @@ SQLite 資料庫位於 `/data/mesh-node-mcp.db`（WAL 模式）。服務共用�
 - 請求使用目標節點在 NodeDB 中被聽到的 channel；traceroute 的 hop limit 取閘道節點 LoRa 設定。
 - 等待回應預設 35 秒，Agent 可用 `timeout_seconds` 拉長。實測在 SHORT_*、MEDIUM_* 預設下回應通常 30 秒內到達，超過 30 秒仍未到達的幾乎不會再到；LONG_* 預設每一跳的空中時間長得多，工具說明提示 Agent 視情況拉長。
 - traceroute 的 SNR 由韌體以 dB×4 回報，-128 表示未知；無法辨識的轉發節點（`0xFFFFFFFF`）顯示為 `unknown`。
-- 訊息、telemetry 請求與 traceroute 共用同一個速率限制器，同一閘道節點的發送額度合併計算。
+- 訊息與所有主動請求（telemetry、traceroute、node info、位置、鄰居資訊）共用同一個速率限制器，同一閘道節點的發送額度合併計算。
 - 韌體的 client API（`PhoneAPI::handleToRadioPacket`，2.7.15 起確認）會丟棄距上一個 traceroute 不到 30 秒的 traceroute，以及距上一個 telemetry 不到 10 秒的 telemetry 封包；丟棄時沒有能對應到請求的錯誤，只會表現為沒有回應。`FirmwarePacer` 依閘道節點與種類排隊，等到間隔（再加 2 秒餘裕）後才送出，等待秒數以 `waited_seconds` 回報。`elapsed_seconds` 從送出那一刻起算，不含這段等待，所以仍代表 mesh 的回應時間。被拒絕、沒有送出的請求不影響下一個請求的時間。
-- 每次 traceroute 與 telemetry 請求都寫入 `probes`，不論有無回應：結果、錯誤原因、去程與回程跳數、路徑上最低的 SNR，以及完整路徑或 telemetry 數值。稽核紀錄只表示送出過，成功率要從這裡計算；`watch_list` 以此回報各節點時窗內的 traceroute 次數與回應次數，不計沒有送出的請求。
+- 每次主動請求都寫入 `probes`，不論有無回應：結果、錯誤原因、去程與回程跳數、路徑上最低的 SNR（traceroute），以及完整路徑、telemetry 數值或其他請求的回覆內容。稽核紀錄只表示送出過，成功率要從這裡計算；`watch_list` 以此回報各節點時窗內的 traceroute 次數與回應次數，不計沒有送出的請求。
+- 其他主動請求（F-40～F-42）與 telemetry、traceroute 走同一套流程（`DiagnosticsService` 的送出、等待、記錄），各請求只提供封包內容與回覆解析。做法比照官方 Android App（`CommandSenderImpl`）：
+
+  | 工具 | port | 請求內容 | 回覆的事件主題 | 韌體條件（2.7.26） |
+  |---|---|---|---|---|
+  | `telemetry_request` | `TELEMETRY_APP` | 只設定所要類別的空子訊息，例如 `health_metrics` | `telemetry` | 各類別由對應模組回覆；健康感測只在接有 MAX30102 或 MLX90614 時存在 |
+  | `telemetry_request`（`pax`） | `PAXCOUNTER_APP` | 空的 `Paxcount` | `paxcounter` | 只有啟用 paxcounter 的 ESP32 節點 |
+  | `nodeinfo_request` | `NODEINFO_APP` | 閘道節點自己的 `User` | `user` | 5 分鐘內送過自己的 NodeInfo、或頻道使用率超過 40% 即略過 |
+  | `position_request` | `POSITION_APP` | 只帶 `time` 的 `Position`，背景優先序 | `position` | 3 分鐘內回覆過即略過（`LOST_AND_FOUND` 除外） |
+  | `neighborinfo_request` | `NEIGHBORINFO_APP` | 空的 payload | `neighborinfo` | 需啟用 neighbor info 模組；2.7.15 沒有回覆功能，2.7.26 有，3 分鐘內回覆過即略過 |
+
+  - 對方沒有任何模組處理該請求時（例如沒有啟用 neighbor info），韌體回 `NO_RESPONSE`，結果為 `failed`；模組因節流略過時（`ignoreRequest`）沒有任何回覆，結果為 `no_response`。工具說明需提醒兩者的差別。
+  - 韌體的 client API 對 `POSITION_APP` 與 `TELEMETRY_APP` 同樣有 10 秒間隔（`PhoneAPI::handleToRadioPacket`），`FirmwarePacer` 新增 `position` 種類；`NODEINFO_APP`、`NEIGHBORINFO_APP`、`PAXCOUNTER_APP` 沒有間隔限制，不排隊。
+  - `nodeinfo_request`：對方把請求中的 `User` 存入自己的 NodeDB（`NodeInfoModule::handleReceivedProtobuf`），所以是雙向交換；韌體不會改寫 client 送出的 NodeInfo 內容，因此請求一律以閘道節點 NodeDB 中自己的紀錄組成，不接受呼叫端指定。對方在 5 分鐘內送過自己的 NodeInfo、或頻道使用率超過 40% 時不回覆。閘道節點韌體只保留第一次學到的公鑰（`NodeDB::updateUser`），回覆帶著不同公鑰時不會更新，但 SDK 的副本會先被改成新公鑰；因此在送出前讀取已保存的公鑰，結果以 `public_key_status`（`same`、`new`、`differs`）標示，`differs` 時提示以 `node_add` 取代（需確認）。
+  - `position_request`：手機送出的位置會被韌體依 channel 精度處理，送出 0,0 會被當成真的座標，因此請求只帶服務時鐘的 `time`。目標節點把只有時間的位置當成校時封包（`NodeDB::updatePosition`），只更新閘道節點紀錄的時間，不覆蓋其位置；若請求走主要 channel，目標節點在時鐘品質較低時也會採用這個時間。單播請求不會交給閘道節點自己的模組處理（`Router::sendLocal`），閘道節點自己的位置不受影響。回覆的座標已依對方 channel 的精度設定截短，結果附上 `precision_bits`。
+  - `neighborinfo_request`：回覆列出對方直接聽到的節點與 SNR，以及對方的廣播間隔；名稱以閘道節點的 NodeDB 對應。
+  - 每次請求都寫入 `probes`，`operation` 為 `nodeinfo`、`position`、`neighborinfo`，pax 與健康感測沿用 `telemetry` 並以 `telemetry_type` 區分。這些不影響 `watch_list` 的 traceroute 統計。
 - 批次探測（C-7）：`probe_start` 解析目標節點（明確清單，或 `watched=true` 取該閘道節點的監看名單；不在 NodeDB 的節點與閘道節點自身列為 skipped），寫入 `probe_jobs` 後立即回傳 job id，由 `ProbeJobService` 的背景工作逐一呼叫同一套診斷流程。速率限制不足時工作會等待而不是失敗。每個閘道節點同時只有一個工作；工作執行中再次 `probe_start` 會回錯誤並指出執行中的 job id，因此重試啟動不會送出第二批。`probe_cancel` 只中斷尚在等待輪到的請求，已送出的請求會等到回應或逾時，結果照常保存；其餘節點記為 `not_sent`。移除閘道節點時取消其工作；服務重新啟動時，仍標示為執行中的工作改為 `interrupted`。
 
 ### 6-3 稽核紀錄
@@ -537,8 +556,8 @@ logging:
 │   │   └── usb_ids.py           # 常見 Meshtastic 板子的 USB ID
 │   ├── services/
 │   │   ├── audit.py             # 稽核紀錄
-│   │   ├── diagnostics.py       # telemetry 請求與 traceroute
-│   │   ├── pacing.py            # 依韌體限制排定 traceroute 與 telemetry 的送出間隔
+│   │   ├── diagnostics.py       # 主動請求：telemetry、traceroute、node info、位置、鄰居資訊
+│   │   ├── pacing.py            # 依韌體限制排定 traceroute、telemetry 與位置請求的送出間隔
 │   │   ├── probes.py            # 批次探測背景工作
 │   │   ├── discovery.py         # 探索結果、使用中檢查與稽核
 │   │   ├── responses.py         # 依 requestId 對應 ACK 與回應
@@ -548,7 +567,7 @@ logging:
 │   │   ├── protobuf.py          # protobuf 轉換輔助
 │   │   ├── admin.py             # 送 AdminMessage 給閘道節點並確認回覆
 │   │   ├── remote_admin.py      # 經閘道節點送 PKI AdminMessage 給遠端節點、session passkey
-│   │   ├── remote.py            # 遠端探測、設定查詢、最愛清單與影子清單
+│   │   ├── remote.py            # 遠端探測、設定與連線狀態查詢、校時、最愛清單與影子清單
 │   │   ├── gateways.py
 │   │   ├── gateway_admin.py     # 新增、移除並保存動態閘道節點
 │   │   ├── nodes.py
