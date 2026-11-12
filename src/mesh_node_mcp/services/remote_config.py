@@ -68,6 +68,10 @@ READBACK_DELAY_SECONDS = 60.0
 READBACK_SPACING_SECONDS = 30.0
 READBACK_ATTEMPTS = 3
 
+# A channel list read this recently stands in for reading every slot again
+# when a channel is added; the slot written is always read again first.
+CHANNEL_LIST_REUSE_SECONDS = 600.0
+
 # AdminModule::handleSetConfig restarts the node after a write unless none of
 # these fields changed; position, network and bluetooth always restart it.
 _RESTART_FIELDS: dict[str, frozenset[str]] = {
@@ -152,10 +156,9 @@ IGNORE_NOTE = (
     "command only acts when the node is in the remote NodeDB, which cannot be read back, "
     "so nothing confirms it."
 )
-CHANNEL_GAP_NOTE = (
-    "Later channels keep their index, unlike channel_delete on a gateway: moving them "
-    "would take one command per channel over the mesh, and a partial failure would leave "
-    "the list half changed."
+CHANNEL_SHIFT_NOTE = (
+    "Later channels move down one slot, as the Meshtastic app and CLI do: both stop "
+    "reading at the first unused slot, so a gap would hide the channels after it."
 )
 PRIMARY_CHANNEL_WARNING = (
     "Nodes still using the old primary channel name or key, this gateway included, no "
@@ -239,6 +242,18 @@ class _Write:
     """Time before the node restarts, added to the read-back delay."""
 
 
+@dataclass(slots=True)
+class _ChannelList:
+    """All slots of a remote node's channels as last read or written.
+
+    Slots after the first unused one are not read; like the Meshtastic app,
+    the service takes them to be unused too.
+    """
+
+    channels: list[channel_pb2.Channel]
+    read_at: float
+
+
 class RemoteConfigService:
     def __init__(
         self,
@@ -266,6 +281,7 @@ class RemoteConfigService:
         self._readback_spacing = readback_spacing_seconds
         self._clock = clock
         self._now = now
+        self._channel_lists: dict[tuple[str, int], _ChannelList] = {}
 
     # --- config sections -------------------------------------------------------
 
@@ -681,16 +697,17 @@ class RemoteConfigService:
         parameters: dict[str, Any] = {"node": node, "index": index}
         indexes = list(range(MAX_CHANNELS)) if index is None else [_checked_index(index)]
         started = self._clock()
-        channels: list[RemoteChannel] = []
+        read: list[channel_pb2.Channel] = []
         warnings: list[str] = []
         unread: list[int] = []
         try:
             target = await self._remote.prepare(gateway, node)
+            read_at = self._clock()
             for position, number in enumerate(indexes):
                 try:
                     channel, read_warnings = await self._read_channel(target, number)
                 except ToolFailure as failure:
-                    if not channels:
+                    if not read:
                         raise
                     unread = indexes[position:]
                     warnings.append(
@@ -700,18 +717,22 @@ class RemoteConfigService:
                     )
                     break
                 warnings.extend(read_warnings)
-                channels.append(RemoteChannel(index=number, **channel_view(channel)))
+                read.append(channel)
+                if index is None and channel.role == channel_pb2.Channel.DISABLED:
+                    break
+            if index is None and not unread:
+                self._remember_channels(target, read, read_at)
         except ToolFailure as failure:
             await self._remote.record_failure(action, gateway, node, parameters, principal, failure)
             raise
         await self._remote.record_read(
-            action, gateway, target, parameters, principal, f"read {len(channels)} channel(s)"
+            action, gateway, target, parameters, principal, f"read {len(read)} channel(s)"
         )
         return RemoteChannelListResult(
             gateway=gateway,
             node=target.id,
             node_name=target.long_name,
-            channels=channels,
+            channels=[RemoteChannel(index=c.index, **channel_view(c)) for c in read],
             unread=unread,
             elapsed_seconds=round(self._clock() - started, 1),
             warnings=warnings,
@@ -725,20 +746,15 @@ class RemoteConfigService:
         *,
         principal: str | None,
     ) -> OperationResult:
-        prepared: dict[str, _Write] = {}
+        prepared: dict[str, Any] = {}
 
         async def plan() -> OperationPlan:
             if not settings.name or not settings.psk:
                 raise ToolFailure("invalid_argument", "a new channel needs a name and a psk")
             target = await self._remote.sender.resolve(gateway, node)
-            current: list[channel_pb2.Channel] = []
-            warnings: list[str] = []
-            for number in range(MAX_CHANNELS):
-                channel, read_warnings = await self._read_channel(target, number)
-                current.append(channel)
-                warnings.extend(read_warnings)
+            current, read_at, warnings = await self._channels_for_add(target)
             check_unique_name(current, settings.name, index=None)
-            slot = next((c for c in current[1:] if c.role == channel_pb2.Channel.DISABLED), None)
+            slot = _first_unused(current)
             if slot is None:
                 raise ToolFailure(
                     "no_free_channel",
@@ -748,6 +764,7 @@ class RemoteConfigService:
             new = channel_pb2.Channel(index=slot.index, role=channel_pb2.Channel.SECONDARY)
             apply_settings(new, settings)
             prepared["write"] = self._channel_write(target, new)
+            prepared["list"] = _ChannelList(_replaced(current, [new]), read_at)
             return OperationPlan(
                 summary=(
                     f"add channel '{settings.name}' at index {slot.index} on remote node "
@@ -758,7 +775,14 @@ class RemoteConfigService:
             )
 
         async def apply(planned: OperationPlan) -> dict[str, Any]:
-            return await self._write(prepared["write"], planned, principal)
+            write: _Write = prepared["write"]
+            detail = await self._write(write, planned, principal)
+            written: _ChannelList = prepared["list"]
+            if detail.get("verified"):
+                self._remember_channels(write.target, written.channels, written.read_at)
+            else:
+                self._forget_channels(write.target)
+            return detail
 
         arguments = settings.model_dump(exclude_none=True)
         return await self._runner.run(
@@ -826,7 +850,10 @@ class RemoteConfigService:
             )
 
         async def apply(planned: OperationPlan) -> dict[str, Any]:
-            return await self._write(prepared["write"], planned, principal)
+            write = prepared["write"]
+            detail = await self._write(write, planned, principal)
+            self._update_channels(write.target, [write.message.set_channel], detail.get("verified"))
+            return detail
 
         arguments = {"index": index, **settings.model_dump(exclude_none=True)}
         return await self._runner.run(
@@ -851,7 +878,7 @@ class RemoteConfigService:
         principal: str | None,
         confirmation_code: str | None,
     ) -> OperationResult:
-        prepared: dict[str, _Write] = {}
+        prepared: dict[str, list[_Write]] = {}
 
         async def plan() -> OperationPlan:
             if _checked_index(index) == 0:
@@ -861,20 +888,28 @@ class RemoteConfigService:
                     hint="Change it with remote_channel_set instead.",
                 )
             target = await self._remote.sender.resolve(gateway, node)
-            current, warnings = await self._read_channel(target, index)
-            new = channel_pb2.Channel(index=index, role=channel_pb2.Channel.DISABLED)
-            prepared["write"] = self._channel_write(target, new)
+            # This slot up to the first unused one; the later channels move down.
+            current, warnings = await self._read_channels(target, index)
+            used = [c for c in current if c.role != channel_pb2.Channel.DISABLED]
+            updated = [_moved(channel, channel.index - 1) for channel in used[1:]]
+            if used:
+                updated.append(
+                    channel_pb2.Channel(index=used[-1].index, role=channel_pb2.Channel.DISABLED)
+                )
+            prepared["writes"] = [self._channel_write(target, channel) for channel in updated]
+            if len(updated) > 1:
+                warnings.append(CHANNEL_SHIFT_NOTE)
             return OperationPlan(
                 summary=(
                     f"delete channel {index} on remote node {target.id} through gateway "
                     f"'{gateway}'; its key is lost unless shared elsewhere"
                 ),
-                changes=diff_channels([current], [new]),
-                warnings=[*warnings, CHANNEL_GAP_NOTE],
+                changes=diff_channels(used, updated),
+                warnings=warnings,
             )
 
         async def apply(planned: OperationPlan) -> dict[str, Any]:
-            return await self._write(prepared["write"], planned, principal)
+            return await self._write_channels(prepared["writes"], planned, principal)
 
         return await self._runner.run(
             action="remote_channel_delete",
@@ -1145,6 +1180,106 @@ class RemoteConfigService:
         channel.index = index
         return channel, warnings
 
+    async def _read_channels(
+        self, target: RemoteTarget, start: int
+    ) -> tuple[list[channel_pb2.Channel], list[str]]:
+        """Read from `start` up to and including the first unused slot."""
+        channels: list[channel_pb2.Channel] = []
+        warnings: list[str] = []
+        for number in range(start, MAX_CHANNELS):
+            channel, read_warnings = await self._read_channel(target, number)
+            channels.append(channel)
+            warnings.extend(read_warnings)
+            if channel.role == channel_pb2.Channel.DISABLED:
+                break
+        return channels, warnings
+
+    async def _channels_for_add(
+        self, target: RemoteTarget
+    ) -> tuple[list[channel_pb2.Channel], float, list[str]]:
+        """All slots, from a recent list when there is one, and when they were read.
+
+        A recent list still gets its first unused slot read again, so a channel
+        another admin added since is never overwritten.
+        """
+        known = self._recent_channels(target)
+        slot = _first_unused(known.channels) if known is not None else None
+        if known is not None and slot is not None:
+            channel, warnings = await self._read_channel(target, slot.index)
+            if channel.role == channel_pb2.Channel.DISABLED:
+                return known.channels, known.read_at, warnings
+            self._forget_channels(target)
+        read_at = self._clock()
+        read, warnings = await self._read_channels(target, 0)
+        return _all_slots(read), read_at, warnings
+
+    def _recent_channels(self, target: RemoteTarget) -> _ChannelList | None:
+        known = self._channel_lists.get((target.gateway, target.num))
+        if known is None or self._clock() - known.read_at > CHANNEL_LIST_REUSE_SECONDS:
+            return None
+        return _ChannelList(list(known.channels), known.read_at)
+
+    def _remember_channels(
+        self, target: RemoteTarget, read: list[channel_pb2.Channel], read_at: float
+    ) -> None:
+        self._channel_lists[(target.gateway, target.num)] = _ChannelList(_all_slots(read), read_at)
+
+    def _forget_channels(self, target: RemoteTarget) -> None:
+        self._channel_lists.pop((target.gateway, target.num), None)
+
+    def _update_channels(
+        self, target: RemoteTarget, written: list[channel_pb2.Channel], verified: bool | None
+    ) -> None:
+        """Keep a known list in step with channels written; drop it when unsure."""
+        known = self._channel_lists.get((target.gateway, target.num))
+        if known is None:
+            return
+        if not verified:
+            self._forget_channels(target)
+            return
+        known.channels = _replaced(known.channels, written)
+
+    async def _write_channels(
+        self, writes: list[_Write], planned: OperationPlan, principal: str | None
+    ) -> dict[str, Any]:
+        """Send channel writes in index order and stop at the first failure.
+
+        A failure after the first write leaves the list partly moved: the moved
+        channel then sits in two slots, and no channel is lost.
+        """
+        results: list[dict[str, Any]] = []
+        for position, write in enumerate(writes):
+            try:
+                detail = await self._write(write, planned, principal)
+            except ToolFailure as failure:
+                self._forget_channels(write.target)
+                if not results:
+                    raise
+                done = ", ".join(str(w.message.set_channel.index) for w in writes[:position])
+                rest = ", ".join(str(w.message.set_channel.index) for w in writes[position:])
+                raise ToolFailure(
+                    failure.code,
+                    f"{failure.message}; channel slots {done} were already written, "
+                    f"{rest} were not",
+                    hint=(
+                        "Check the list with remote_channel_list; a moved channel may now "
+                        "appear twice. Delete the duplicate once the node answers again."
+                    ),
+                ) from failure
+            results.append({"index": write.message.set_channel.index, **detail})
+        planned.warnings[:] = list(dict.fromkeys(planned.warnings))
+        verified = [r.get("verified") for r in results]
+        target = writes[0].target
+        overall = None if None in verified else all(verified)
+        self._update_channels(target, [w.message.set_channel for w in writes], overall)
+        return {
+            "remote_acknowledged": all(r["remote_acknowledged"] for r in results),
+            "firmware_version": results[-1]["firmware_version"],
+            "expect_restart": False,
+            "verified": overall,
+            "writes": results,
+        }
+
     def _channel_write(self, target: RemoteTarget, channel: channel_pb2.Channel) -> _Write:
         index = channel.index
         return _Write(
@@ -1158,6 +1293,33 @@ class RemoteConfigService:
             ),
             restart=False,
         )
+
+
+def _all_slots(read: list[channel_pb2.Channel]) -> list[channel_pb2.Channel]:
+    """Every slot, those after the read ones unused."""
+    by_index = {channel.index: channel for channel in read}
+    return [
+        by_index.get(i, channel_pb2.Channel(index=i, role=channel_pb2.Channel.DISABLED))
+        for i in range(MAX_CHANNELS)
+    ]
+
+
+def _replaced(
+    channels: list[channel_pb2.Channel], written: list[channel_pb2.Channel]
+) -> list[channel_pb2.Channel]:
+    by_index = {channel.index: channel for channel in written}
+    return [by_index.get(channel.index, channel) for channel in channels]
+
+
+def _first_unused(channels: list[channel_pb2.Channel]) -> channel_pb2.Channel | None:
+    return next((c for c in channels[1:] if c.role == channel_pb2.Channel.DISABLED), None)
+
+
+def _moved(channel: channel_pb2.Channel, index: int) -> channel_pb2.Channel:
+    moved = channel_pb2.Channel()
+    moved.CopyFrom(channel)
+    moved.index = index
+    return moved
 
 
 def check_section(section: str, values: dict[str, Any]) -> None:

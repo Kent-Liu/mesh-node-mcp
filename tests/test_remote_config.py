@@ -18,7 +18,8 @@ from mesh_node_mcp.services.probes import ProbeJobService, ProbeJobStatus
 from mesh_node_mcp.services.remote import RemoteService
 from mesh_node_mcp.services.remote_admin import RemoteAdminSender
 from mesh_node_mcp.services.remote_config import (
-    CHANNEL_GAP_NOTE,
+    CHANNEL_LIST_REUSE_SECONDS,
+    CHANNEL_SHIFT_NOTE,
     LEAVES_RADIO_WARNING,
     PRIMARY_CHANNEL_WARNING,
     RemoteConfigService,
@@ -54,6 +55,7 @@ class Setup:
     iface: FakeInterface
     node: FakeRemoteNode
     fixture: Any
+    clock: ManualClock
 
     def variants(self) -> list[str | None]:
         return [
@@ -116,8 +118,9 @@ def setup(*, readback_delay: float = 0, rate_limit: RateLimitConfig | None = Non
         audit,
         readback_delay_seconds=readback_delay,
         readback_spacing_seconds=0,
+        clock=clock,
     )
-    return Setup(service, jobs, iface, node, fx)
+    return Setup(service, jobs, iface, node, fx, clock)
 
 
 def run[T](fn: Callable[[], Awaitable[T]]) -> T:
@@ -461,16 +464,27 @@ def test_ignoring_the_gateway_or_the_node_itself_is_refused() -> None:
 # --- channels ------------------------------------------------------------------
 
 
-def test_channel_list_reads_every_slot_or_one() -> None:
+def channel_reads(s: Setup) -> int:
+    return s.variants().count("get_channel_request")
+
+
+def add_secondary(s: Setup, index: int, name: str) -> None:
+    channel = s.node.channels[index]
+    channel.role = channel_pb2.Channel.SECONDARY
+    channel.settings.name = name
+    channel.settings.psk = bytes(range(16))
+
+
+def test_channel_list_stops_at_the_first_unused_slot() -> None:
     s = setup()
 
     listed = run(lambda: s.service.list_channels("gw", REMOTE_ID, index=None, principal=None))
 
-    assert [c.role for c in listed.channels] == ["PRIMARY", "SECONDARY", *["DISABLED"] * 6]
+    # Like the Meshtastic app: slots after the first unused one are not read.
+    assert [c.role for c in listed.channels] == ["PRIMARY", "SECONDARY", "DISABLED"]
     assert (listed.channels[1].name, listed.channels[1].encryption) == ("Team", "aes256")
     assert listed.unread == []
-    requests = [m for m in s.variants() if m == "get_channel_request"]
-    assert len(requests) == 8
+    assert channel_reads(s) == 3
 
     one = run(lambda: s.service.list_channels("gw", REMOTE_ID, index=1, principal=None))
     assert [c.index for c in one.channels] == [1]
@@ -506,7 +520,7 @@ def test_channel_add_takes_the_first_free_slot() -> None:
 def test_channel_add_waits_for_airtime_after_reading_every_slot() -> None:
     from mesh_node_mcp.services.channel_admin import ChannelSettingsInput
 
-    # The default burst of 3 is spent by the eight channel reads, so the write
+    # The default burst of 3 is spent by the channel reads, so the write
     # has to wait for the bucket to refill. A fast refill keeps the test short.
     s = setup(rate_limit=RateLimitConfig(burst=3, per_minute=600))
 
@@ -518,6 +532,87 @@ def test_channel_add_waits_for_airtime_after_reading_every_slot() -> None:
 
     assert result.status == "applied"
     assert s.node.channels[2].settings.name == "Ops"
+
+
+def test_channel_add_reads_up_to_the_first_unused_slot_without_a_recent_list() -> None:
+    from mesh_node_mcp.services.channel_admin import ChannelSettingsInput
+
+    s = setup()
+
+    result = run(
+        lambda: s.service.add_channel(
+            "gw", REMOTE_ID, ChannelSettingsInput(name="Ops", psk="random"), principal=None
+        )
+    )
+
+    assert result.status == "applied"
+    # Slots 0, 1 and the free slot 2, then the read-back of slot 2.
+    assert channel_reads(s) == 4
+
+
+def test_channel_add_after_a_list_reads_only_the_slot_it_writes() -> None:
+    from mesh_node_mcp.services.channel_admin import ChannelSettingsInput
+
+    s = setup()
+    run(lambda: s.service.list_channels("gw", REMOTE_ID, index=None, principal=None))
+    before = channel_reads(s)
+
+    first = run(
+        lambda: s.service.add_channel(
+            "gw", REMOTE_ID, ChannelSettingsInput(name="Ops", psk="random"), principal=None
+        )
+    )
+    second = run(
+        lambda: s.service.add_channel(
+            "gw", REMOTE_ID, ChannelSettingsInput(name="Field", psk="random"), principal=None
+        )
+    )
+
+    assert (first.status, second.status) == ("applied", "applied")
+    assert [c.settings.name for c in s.node.channels[2:4]] == ["Ops", "Field"]
+    # Each add: the free slot once before the write and once to read it back.
+    assert channel_reads(s) - before == 4
+    with pytest.raises(ToolFailure):
+        run(
+            lambda: s.service.add_channel(
+                "gw", REMOTE_ID, ChannelSettingsInput(name="Ops", psk="random"), principal=None
+            )
+        )
+
+
+def test_channel_add_reads_everything_again_when_the_list_is_out_of_date() -> None:
+    from mesh_node_mcp.services.channel_admin import ChannelSettingsInput
+
+    s = setup()
+    run(lambda: s.service.list_channels("gw", REMOTE_ID, index=None, principal=None))
+    # Another admin took slot 2 since the list was read.
+    add_secondary(s, 2, "Theirs")
+
+    result = run(
+        lambda: s.service.add_channel(
+            "gw", REMOTE_ID, ChannelSettingsInput(name="Ops", psk="random"), principal=None
+        )
+    )
+
+    assert result.status == "applied"
+    assert [c.settings.name for c in s.node.channels[2:4]] == ["Theirs", "Ops"]
+
+
+def test_channel_list_is_not_reused_after_ten_minutes() -> None:
+    from mesh_node_mcp.services.channel_admin import ChannelSettingsInput
+
+    s = setup()
+    run(lambda: s.service.list_channels("gw", REMOTE_ID, index=None, principal=None))
+    s.clock.advance(CHANNEL_LIST_REUSE_SECONDS + 1)
+    before = channel_reads(s)
+
+    run(
+        lambda: s.service.add_channel(
+            "gw", REMOTE_ID, ChannelSettingsInput(name="Ops", psk="random"), principal=None
+        )
+    )
+
+    assert channel_reads(s) - before == 4
 
 
 def test_channel_set_on_the_primary_name_needs_confirmation() -> None:
@@ -551,8 +646,12 @@ def test_channel_set_on_the_primary_name_needs_confirmation() -> None:
     assert PRIMARY_CHANNEL_WARNING in preview.warnings
 
 
-def test_channel_delete_leaves_later_channels_in_place() -> None:
+def test_channel_delete_moves_later_channels_down() -> None:
     s = setup()
+    add_secondary(s, 2, "Ops")
+    add_secondary(s, 3, "Field")
+    ops = bytes(s.node.channels[2].settings.SerializeToString())
+    field = bytes(s.node.channels[3].settings.SerializeToString())
 
     with pytest.raises(ToolFailure):
         run(
@@ -567,13 +666,71 @@ def test_channel_delete_leaves_later_channels_in_place() -> None:
         )
     )
 
-    assert CHANNEL_GAP_NOTE in result.warnings
-    assert s.node.channels[1].role == channel_pb2.Channel.DISABLED
+    assert CHANNEL_SHIFT_NOTE in result.warnings
+    moved = [bytes(c.settings.SerializeToString()) for c in s.node.channels[1:3]]
+    assert moved == [ops, field]
+    assert [c.role for c in s.node.channels[1:4]] == [
+        channel_pb2.Channel.SECONDARY,
+        channel_pb2.Channel.SECONDARY,
+        channel_pb2.Channel.DISABLED,
+    ]
+    assert {c.path.split(".")[0] for c in result.changes} == {
+        "channel[1]",
+        "channel[2]",
+        "channel[3]",
+    }
     assert result.detail is not None and result.detail["verified"] is True
+    assert [w["index"] for w in result.detail["writes"]] == [1, 2, 3]
+
+
+def test_deleting_the_last_channel_writes_one_slot() -> None:
+    s = setup()
+
+    result = confirmed(
+        lambda code: s.service.delete_channel(
+            "gw", REMOTE_ID, 1, principal=None, confirmation_code=code
+        )
+    )
+
+    assert CHANNEL_SHIFT_NOTE not in result.warnings
+    assert s.node.channels[1].role == channel_pb2.Channel.DISABLED
+    assert len(s.commands()) == 1
     again = run(
         lambda: s.service.delete_channel("gw", REMOTE_ID, 1, principal=None, confirmation_code=None)
     )
     assert again.status == "no_change"
+
+
+def test_channel_delete_stopped_halfway_reports_what_was_written() -> None:
+    s = setup()
+    add_secondary(s, 2, "Ops")
+    add_secondary(s, 3, "Field")
+    handle = s.node.handle
+    writes: list[int] = []
+
+    def refuse_second_write(message: admin_pb2.AdminMessage, *args: Any) -> Any:
+        if message.WhichOneof("payload_variant") == "set_channel":
+            writes.append(message.set_channel.index)
+            if len(writes) == 2:
+                return "BAD_REQUEST", None
+        return handle(message, *args)
+
+    s.node.handle = refuse_second_write  # type: ignore[method-assign]
+    preview = run(
+        lambda: s.service.delete_channel("gw", REMOTE_ID, 1, principal=None, confirmation_code=None)
+    )
+
+    with pytest.raises(ToolFailure) as failed:
+        run(
+            lambda: s.service.delete_channel(
+                "gw", REMOTE_ID, 1, principal=None, confirmation_code=preview.confirmation_code
+            )
+        )
+
+    assert "slots 1 were already written, 2, 3 were not" in failed.value.message
+    assert failed.value.hint is not None and "remote_channel_list" in failed.value.hint
+    # Ops now sits in slots 1 and 2; Field was never touched.
+    assert [c.settings.name for c in s.node.channels[1:4]] == ["Ops", "Ops", "Field"]
 
 
 # --- keys and reboot -----------------------------------------------------------

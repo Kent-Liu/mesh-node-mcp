@@ -171,10 +171,11 @@ read, so the command is always sent and nothing confirms it.
 REMOTE_CHANNEL_LIST_DESCRIPTION = f"""\
 List a remote node's channels through a gateway: role, name, the kind of
 encryption (never the key), uplink and downlink, position precision and mute.
-Each channel is one request over LoRa, so all eight slots take eight round
-trips and wait out the per-gateway rate limit between them; pass `index` to
-read one channel. When a read fails after the first, the channels read so far
-are returned and the rest are listed in `unread`.
+Each channel is one request over LoRa and the reads wait out the per-gateway
+rate limit between them. Like the Meshtastic app, reading stops at the first
+unused slot, so a node with three channels takes four round trips; pass
+`index` to read one channel. When a read fails after the first, the channels
+read so far are returned and the rest are listed in `unread`.
 
 {REMOTE_NOTE}
 
@@ -183,8 +184,10 @@ are returned and the rest are listed in `unread`.
 
 REMOTE_CHANNEL_ADD_DESCRIPTION = f"""\
 Add a secondary channel to a remote node through a gateway, in its first unused
-slot. The service reads all eight channels first (eight round trips) to find
-the slot and to refuse a name already in use. `psk` is required: usually the
+slot. With a remote_channel_list of the node from the last 10 minutes, only
+that slot is read again before writing; otherwise the channels are read up to
+the first unused slot, one round trip each. A name already in use is refused.
+`psk` is required: usually the
 key the other nodes on that channel use. 'random' gives the node a key nobody
 else has, since keys are never shown, so it only makes sense when the same key
 is set elsewhere afterwards.
@@ -220,10 +223,12 @@ the audit log.
 """
 
 REMOTE_CHANNEL_DELETE_DESCRIPTION = f"""\
-Delete a secondary channel of a remote node through a gateway by marking its
-slot unused. Later channels keep their index, unlike channel_delete on a
-gateway, so a failure halfway never leaves the list half moved. The primary
-channel cannot be deleted. Its key is lost unless shared elsewhere.
+Delete a secondary channel of a remote node through a gateway. Later channels
+move down one slot, as the Meshtastic app does, so the list stays without gaps;
+each moved channel is one more write and read-back. If a write fails halfway
+the call stops and says which slots were written; a moved channel may then
+appear twice and no channel is lost. The primary channel cannot be deleted.
+Its key is lost unless shared elsewhere.
 
 {_CONFIRM_NOTE}
 
