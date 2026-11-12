@@ -129,7 +129,7 @@ TLS 的反向代理連線，不要把 8080 port 直接開放到網際網路。
 | `config_get` | read | 讀取 config 與 module config 區段 |
 | `config_export` | read | 將節點設定匯出為 YAML |
 | `config_set` | dangerous | 變更設定欄位（LoRa、device、position、power、network 等） |
-| `node_set_owner` | write | 設定長名與短名 |
+| `node_set_owner` | write | 設定長名與短名，節點會重新開機 |
 | `position_set_fixed` | write | 設定固定座標 |
 | `position_clear_fixed` | write | 清除固定座標 |
 | `node_set_favorite` | write | 加入或移除最愛節點 |

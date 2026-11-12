@@ -223,7 +223,7 @@ MCP 2026-07-28 協定版本改為無狀態設計，對本專案有以下影響�
 - 一次需要多個指令時（例如刪除 channel 後重寫後續 channel、以 replace 模式匯入 URL），以 `begin_edit_settings`／`commit_edit_settings` 包成交易，節點只儲存與重新開機一次。
 - 節點接受後，同步更新 SDK 保存在記憶體中的設定、channel 與 NodeDB，使查詢工具立即反映變更；節點若已重新開機斷線則略過，重新連線時會重新讀取。
 - config 區段寫入時送出整個區段：以目前值為底合併指定欄位，未指定的欄位維持原值。
-- 設定 owner 時一併送出目前的 `is_licensed`，因為韌體每次都會以訊息中的值覆寫。
+- 設定 owner 時一併送出目前的 `is_licensed`，因為韌體每次都會以訊息中的值覆寫。owner 有變更時節點會重新開機（`AdminModule::handleSetOwner`），結果附上提醒。
 - 校時（F-43，`node_set_time`）送出 `set_time_only`，值為服務時鐘的 Unix 秒數，風險為 `write`。韌體以 NTP 品質套用（`perhapsSetRTC`，2.7.26）：目前時鐘品質低於 NTP（未校時、裝置 RTC、從其他節點得知）時採用；已是 NTP 或 GPS 品質時，距上次校時超過 30 分鐘才採用；早於韌體建置時間的值一律忽略。忽略時沒有任何回覆，節點仍回 `NONE`，因此結果只表示節點已接受指令，並在說明中列出上述規則。
 - 連線狀態（F-44，`node_connection_status`）以 `get_device_connection_status_request` 查詢，風險為 `read`。回覆只包含節點硬體具備的介面（Wi-Fi、乙太網路、藍牙、序列埠）；藍牙配對 PIN 遮蔽後回傳。
 

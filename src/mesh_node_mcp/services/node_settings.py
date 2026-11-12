@@ -86,6 +86,13 @@ LINK_CONFIG_FIELDS = {
     "serial": frozenset({"security.serial_enabled"}),
 }
 
+# AdminModule::handleSetOwner saves with a restart whenever the owner changed
+# (firmware 2.7.26).
+OWNER_RESTART_WARNING = (
+    "The node restarts to apply a new owner. The service reconnects automatically; the "
+    "gateway can show as disconnected for up to a minute."
+)
+
 _HEX_ID = re.compile(r"^!?([0-9a-fA-F]{8})$")
 
 LONG_NAME_MAX_BYTES = 39
@@ -200,6 +207,7 @@ class NodeSettingsService:
                     FieldChange(path=f"owner.{c.path}", current=c.current, new=c.new)
                     for c in changes
                 ],
+                warnings=[OWNER_RESTART_WARNING],
             )
 
         async def apply(planned: OperationPlan) -> dict[str, Any]:

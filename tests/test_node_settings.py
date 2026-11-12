@@ -11,7 +11,7 @@ from mesh_node_mcp.mcp.server import create_mcp_server
 from mesh_node_mcp.safety.redaction import REDACTED
 from mesh_node_mcp.safety.risk import Risk
 from mesh_node_mcp.services.admin import send_admin
-from mesh_node_mcp.services.node_settings import WRITABLE_CONFIG_SECTIONS
+from mesh_node_mcp.services.node_settings import OWNER_RESTART_WARNING, WRITABLE_CONFIG_SECTIONS
 from mesh_node_mcp.services.operations import OperationStatus
 from mesh_node_mcp.storage.repositories import recent_audit
 from tests.fakes import (
@@ -123,6 +123,7 @@ def test_set_owner_sends_only_given_names_and_updates_nodedb() -> None:
     own = s.iface.getMyNodeInfo()["user"]  # type: ignore[index]
     assert (own["longName"], own["shortName"]) == ("Base Camp", "BC")
     assert result.detail == {"admin_messages_sent": 1, "admin_messages_acknowledged": 1}
+    assert result.warnings == [OWNER_RESTART_WARNING]
     assert s.audit()[0]["outcome"] == "success"
 
 

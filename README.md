@@ -141,7 +141,7 @@ risk of that call.
 | `config_get` | read | Read config and module config sections |
 | `config_export` | read | Export the node configuration as YAML |
 | `config_set` | dangerous | Change config fields (LoRa, device, position, power, network, ...) |
-| `node_set_owner` | write | Set long and short name |
+| `node_set_owner` | write | Set long and short name; the node restarts |
 | `position_set_fixed` | write | Set a fixed position |
 | `position_clear_fixed` | write | Clear the fixed position |
 | `node_set_favorite` | write | Mark or unmark a favorite node |

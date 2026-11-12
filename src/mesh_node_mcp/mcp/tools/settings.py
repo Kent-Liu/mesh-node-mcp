@@ -30,7 +30,8 @@ NODE_SET_OWNER_DESCRIPTION = f"""\
 Set the owner names of a gateway node: long name (up to 39 UTF-8 bytes), short
 name (up to 4 bytes, often initials or one emoji) and whether it accepts direct
 messages. Omitted fields stay unchanged; `no_change` is returned when the values
-already match.
+already match. The node restarts after an owner change; the gateway reconnects
+on its own.
 
 {_ADMIN_NOTE}
 
