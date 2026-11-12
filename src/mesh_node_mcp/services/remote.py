@@ -860,20 +860,25 @@ class RemoteService:
         self,
         target: RemoteTarget,
         message: admin_pb2.AdminMessage | Callable[[], admin_pb2.AdminMessage],
+        *,
+        wait_for_airtime: bool = False,
     ) -> SentCommand:
         """Send one admin command and raise unless it was sent and not refused.
 
         `message` can be a function building the command, called right before
-        each send, for commands carrying the current time.
+        each send, for commands carrying the current time. wait_for_airtime is
+        for commands that continue a series of requests, such as a write after
+        the reads that planned it: those reads used up the rate limit, so the
+        command waits for it instead of failing.
         """
         build = message if callable(message) else lambda: message
-        became_trusted = await self._ensure_write_session(target)
-        answer = await self._sender.request(target, build())
+        became_trusted = await self._ensure_write_session(target, wait_for_airtime)
+        answer = await self._sender.request(target, build(), wait_for_airtime=wait_for_airtime)
         if answer.state == "rejected" and answer.error_reason == "ADMIN_BAD_SESSION_KEY":
             # The node restarted or dropped the passkey early; get a new one once.
             self._sender.forget_session(target)
-            became_trusted |= await self._ensure_write_session(target)
-            answer = await self._sender.request(target, build())
+            became_trusted |= await self._ensure_write_session(target, wait_for_airtime)
+            answer = await self._sender.request(target, build(), wait_for_airtime=wait_for_airtime)
         record, trusted_now = await self._record_contact(target, answer, command=True)
         unacknowledged = answer.state == "failed" and answer.error_reason in UNACKNOWLEDGED_REASONS
         if answer.state == "rejected" or (answer.state == "failed" and not unacknowledged):
@@ -946,7 +951,9 @@ class RemoteService:
         ensure_writable(lookup_status(self._statuses, gateway))
         return await self._sender.resolve(gateway, node)
 
-    async def _ensure_write_session(self, target: RemoteTarget) -> bool:
+    async def _ensure_write_session(
+        self, target: RemoteTarget, wait_for_airtime: bool = False
+    ) -> bool:
         """Make sure there is a current passkey and the node's firmware allows writes (F-29).
 
         Returns whether this made the node trusted for the first time.
@@ -960,6 +967,7 @@ class RemoteService:
                 target,
                 admin_pb2.AdminMessage(get_device_metadata_request=True),
                 answer=_METADATA,
+                wait_for_airtime=wait_for_airtime,
             )
             record, became_trusted = await self._record_contact(target, answer, probe=True)
             if answer.state == "no_response":

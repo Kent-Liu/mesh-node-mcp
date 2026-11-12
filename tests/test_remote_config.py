@@ -9,6 +9,7 @@ import anyio
 import pytest
 from meshtastic.protobuf import admin_pb2, channel_pb2, config_pb2, portnums_pb2
 
+from mesh_node_mcp.config import RateLimitConfig
 from mesh_node_mcp.errors import ToolFailure
 from mesh_node_mcp.safety.redaction import REDACTED
 from mesh_node_mcp.services.audit import AuditLog
@@ -75,7 +76,7 @@ class Setup:
         return self.fixture.database.run_sync(recent_audit)
 
 
-def setup(*, readback_delay: float = 0) -> Setup:
+def setup(*, readback_delay: float = 0, rate_limit: RateLimitConfig | None = None) -> Setup:
     iface = FakeInterface()
     clock = ManualClock()
     node = FakeRemoteNode(
@@ -84,7 +85,7 @@ def setup(*, readback_delay: float = 0) -> Setup:
     add_remote(iface, node, name="Hill Site")
     caller = DirectCaller({"gw": iface})
     statuses = [connected_status("gw")]
-    fx = make_message_service(caller, statuses)
+    fx = make_message_service(caller, statuses, rate_limit=rate_limit)
     answer_admin(iface, fx.acks)
     audit = AuditLog(fx.database)
     remote = RemoteService(
@@ -500,6 +501,23 @@ def test_channel_add_takes_the_first_free_slot() -> None:
     assert result.detail is not None and result.detail["verified"] is True
     written = next(row for row in s.audit() if row["action"] == "remote_channel_add")
     assert key not in str(written["parameters"])
+
+
+def test_channel_add_waits_for_airtime_after_reading_every_slot() -> None:
+    from mesh_node_mcp.services.channel_admin import ChannelSettingsInput
+
+    # The default burst of 3 is spent by the eight channel reads, so the write
+    # has to wait for the bucket to refill. A fast refill keeps the test short.
+    s = setup(rate_limit=RateLimitConfig(burst=3, per_minute=600))
+
+    result = run(
+        lambda: s.service.add_channel(
+            "gw", REMOTE_ID, ChannelSettingsInput(name="Ops", psk="random"), principal=None
+        )
+    )
+
+    assert result.status == "applied"
+    assert s.node.channels[2].settings.name == "Ops"
 
 
 def test_channel_set_on_the_primary_name_needs_confirmation() -> None:

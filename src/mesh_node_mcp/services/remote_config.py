@@ -1033,9 +1033,14 @@ class RemoteConfigService:
         *,
         note: str = READBACK_NOTE,
     ) -> dict[str, Any]:
-        """Send the command, then read back right away or start a read-back job."""
+        """Send the command, then read back right away or start a read-back job.
+
+        The command waits for airtime: it follows the reads that planned it or
+        precedes a read-back, so failing on the rate limit here would leave a
+        half-done call that cannot succeed under the default limits.
+        """
         target = write.target
-        sent = await self._remote.send_command(target, write.message)
+        sent = await self._remote.send_command(target, write.message, wait_for_airtime=True)
         self._remote.watch_command(sent)
         planned.warnings.extend(self._remote.command_warnings(sent, shadow=False))
         detail: dict[str, Any] = {
