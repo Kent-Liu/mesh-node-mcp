@@ -184,8 +184,12 @@ call can therefore take a read, a passkey request, the command wait and a
 read-back: about 210 seconds at the defaults, so set the MCP client's tool
 timeout above that. When the change restarts the node, the call returns after
 the command and a background read-back job follows; `probe_status` shows it.
-`remote_channel_list` and `remote_channel_add` read the channels one request
-each and wait out the rate limit between them, so they take longer still.
+`remote_channel_list` reads the channels one request each, up to the first
+unused slot, and waits out the rate limit between them, so it takes longer
+still. `remote_channel_add` reuses a channel list read in the last 10 minutes
+and then only re-reads the slot it writes, so list the channels first.
+`remote_channel_delete` moves the later channels down one slot, as the
+Meshtastic app does, which takes one write and one read-back per moved channel.
 
 Remote changes that cannot be undone over the mesh are refused: an admin key
 list without the gateway's key, ignoring the gateway, deleting the primary

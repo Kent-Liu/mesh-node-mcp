@@ -319,7 +319,7 @@ MCP 2026-07-28 協定版本改為無狀態設計，對本專案有以下影響�
 | `remote_node_set_ignored` | `write` | `set_ignored_node`、`remove_ignored_node` | 無法讀回（同最愛） |
 | `remote_channel_list` | `write` | `get_channel_request` | — |
 | `remote_channel_add`、`remote_channel_set` | `dangerous`（依欄位） | `set_channel` | 讀回該 channel |
-| `remote_channel_delete` | `dangerous` | `set_channel`（`DISABLED`） | 讀回該 channel |
+| `remote_channel_delete` | `dangerous` | `set_channel`：後面的 channel 依序前移一格，最後一格設為 `DISABLED` | 讀回寫入的每個 channel |
 | `remote_security_regenerate_keys` | `dangerous` | `set_config`（security，私鑰為空） | 見下 |
 | `remote_device_reboot` | `dangerous` | `reboot_seconds` | 回來後的裝置資訊 |
 
@@ -327,8 +327,14 @@ MCP 2026-07-28 協定版本改為無狀態設計，對本專案有以下影響�
 
 - 讀取、合併、寫入：寫入前以 get 請求讀取目前值（`remote_config_get` 的流程，但服務內部保留未遮蔽的值），以此為底合併指定的欄位並計算差異，沒有變更時回 `no_change`、不發送。get 的回覆附有新的 passkey，所以讀取同時取得寫入所需的 passkey。預覽中的秘密欄位遮蔽。需確認的變更在帶確認碼的第二次呼叫時重新讀取，節點的值在兩次呼叫之間改變時確認碼不符，與本機相同。
 - security 區段寫入一律帶回讀到的私鑰，否則節點會產生新的金鑰對；私鑰只存在服務的記憶體中，不進結果、預覽、稽核與資料庫。
-- 每個指令單獨送出，不使用編輯交易（5-9）。channel 刪除只把該位置設為 `DISABLED`，後面的 channel 不前移，避免多個指令中途失敗時留下一半的變更；與本機 `channel_delete` 不同，結果中註明。
-- channel 一次只能讀一個（`get_channel_request` 帶 index + 1）。`remote_channel_list` 預設依序讀 8 個，可用 `index` 只讀一個；第一個之後的讀取失敗時回傳已讀到的部分，其餘列在 `unread`。`remote_channel_add` 先讀完 8 個以找出第一個空位並檢查名稱重複，且必須指定 `psk`：結果不顯示金鑰，隨機金鑰在遠端節點上等於沒有其他節點知道。
+- 每個指令單獨送出，不使用編輯交易（5-9）。
+- channel 清單維持連續，與官方 Android app、CLI 相同：兩者讀 channel 時都讀到第一個 `DISABLED` 就停，中間留下空位會讓它們看不到後面的 channel。`remote_channel_delete` 因此把後面的 channel 依序前移一格（index k+1 寫到 k，依此類推），再把最後一格設為 `DISABLED`；預覽列出每個會改寫的位置。寫入由低 index 往高 index 依序送出，中途失敗時停止，結果列出已寫入與未寫入的位置，並提示以 `remote_channel_list` 確認；此時清單可能暫時有兩格相同的 channel，重新執行刪除或手動修正即可，不會遺失尚未前移的 channel。
+- channel 一次只能讀一個（`get_channel_request` 帶 index + 1）。`remote_channel_list` 從 index 0 依序讀到第一個 `DISABLED` 為止（含該格；8 格都在使用時讀滿 8 個），可用 `index` 只讀一個；第一個之後的讀取失敗時回傳已讀到的部分，其餘列在 `unread`。與 Android app 相同，已有空位的節點（例如舊版工具刪除留下的）看不到空位後面的 channel，結果不另行偵測。
+- 服務在記憶體中保留每個遠端節點最近一次讀到的 channel 清單與讀取時間（`remote_channel_list` 完整讀完，或 add、set、delete 寫入並讀回後更新），10 分鐘內有效，服務重新啟動即清除。`remote_channel_add` 必須指定 `psk`（結果不顯示金鑰，隨機金鑰在遠端節點上等於沒有其他節點知道），找空位與檢查名稱重複的方式：
+  - 有效的清單：以清單中第一個 `DISABLED` 為目標位置、以清單檢查名稱重複，寫入前只重讀目標位置。該位置已不是 `DISABLED`（有其他管理者改過）時捨棄清單，改為完整讀取。
+  - 沒有或已過期：依 `remote_channel_list` 的規則讀到第一個 `DISABLED` 為止。
+  - 共同管理的節點在 10 分鐘內被他人改過時，名稱重複檢查可能依據舊資料；目標位置一定重讀，因此不會覆寫他人的 channel。
+- `remote_channel_delete` 讀取被刪位置到第一個 `DISABLED` 之間的每一格（不使用保留的清單，因為前移會改寫這些位置），刪除最後一個使用中的 channel 時只需讀一格。
 - 一次呼叫中要送多個請求（channel 讀取、讀回）時，遇到速率限制改為等待，不回 `rate_limited`；背景讀回也一樣。
 - 讀回確認：依上述韌體規則預估這次寫入是否使節點重新開機，結果以 `expect_restart` 標示。不重新開機的寫入在指令等待（`command_wait_seconds`）後立即以 get 請求讀回並逐欄比對，結果的 `verified` 為是否一致（讀不到時為 null）並列出不一致的欄位。會重新開機的寫入不在呼叫中等待，結果附上 `readback_job_id`：背景工作在送出後 60 秒開始讀回，最多 3 次、間隔 30 秒，結果寫入 `probes`，以 `probe_status` 查詢。
 - 讀回工作存於 `probe_jobs`（`operation` 為 `remote_readback`），新增欄位保存要讀的區段與預期值（資料庫 V12）；秘密欄位只保存 SHA-256 雜湊供比對，不保存原值。`probe_start` 不接受這種工作，`probe_cancel` 可以取消。讀回工作不佔用閘道節點「同時一個批次工作」的名額。節點收到答覆或錯誤是拒絕（`remote_not_trusted`、`node_rejected`）時停止，否則讀滿 3 次。服務重新啟動時與其他工作一樣標為 `interrupted`。

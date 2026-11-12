@@ -159,8 +159,11 @@ session passkey，一個指令可能需要兩個請求。
 等工具）會先讀取目前值，因為韌體每次寫入都以整個區段取代，寫入後再讀回確認。所以
 一次呼叫可能包含讀取、passkey 請求、指令等待與讀回，預設值下約 210 秒，MCP client
 的工具逾時請設得比這更長。會讓節點重新開機的變更在送出指令後就回傳，之後由背景
-讀回工作確認，可用 `probe_status` 查看。`remote_channel_list` 與 `remote_channel_add`
-每個 channel 各要一個請求，中間會等速率限制，所以花的時間更長。
+讀回工作確認，可用 `probe_status` 查看。`remote_channel_list` 每個 channel 各要一個
+請求，讀到第一個未使用的位置為止，中間會等速率限制，所以花的時間更長。
+`remote_channel_add` 會沿用 10 分鐘內讀過的 channel 清單，只重讀要寫入的那一格，
+所以建議先列出 channel 再新增。`remote_channel_delete` 與 Meshtastic app 一樣把後面
+的 channel 往前移一格，每移動一個 channel 就多一次寫入與讀回。
 
 無法經 mesh 補救的遠端變更一律拒絕：admin key 清單不含閘道節點的公鑰、忽略閘道
 節點、刪除 primary channel、透過 `remote_config_set` 設定金鑰。會讓節點離開閘道節點
