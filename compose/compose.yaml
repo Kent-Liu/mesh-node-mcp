@@ -9,7 +9,7 @@ name: mesh-node-mcp
 
 services:
   mesh-node-mcp:
-    image: ghcr.io/OWNER/mesh-node-mcp:latest
+    image: ghcr.io/kent-liu/mesh-node-mcp:latest
     restart: unless-stopped
     ports:
       - "8080:8080"

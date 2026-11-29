@@ -34,7 +34,7 @@ You need Docker with Compose, and a node reachable over TCP (Wi-Fi or Ethernet,
 port 4403) or plugged in over USB on a Linux host.
 
 ```sh
-git clone https://github.com/OWNER/mesh-node-mcp.git
+git clone https://github.com/Kent-Liu/mesh-node-mcp.git
 cd mesh-node-mcp
 
 cp config/config.example.yaml config/config.yaml

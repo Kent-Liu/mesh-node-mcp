@@ -29,7 +29,7 @@ USB 序列埠與一個或多個節點維持長連線，讓任何支援 MCP 的 A
 port 4403），或在 Linux 主機上以 USB 連接的節點。
 
 ```sh
-git clone https://github.com/OWNER/mesh-node-mcp.git
+git clone https://github.com/Kent-Liu/mesh-node-mcp.git
 cd mesh-node-mcp
 
 cp config/config.example.yaml config/config.yaml
