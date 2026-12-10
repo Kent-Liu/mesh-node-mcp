@@ -33,14 +33,22 @@ git clone https://github.com/Kent-Liu/mesh-node-mcp.git
 cd mesh-node-mcp
 
 cp config/config.example.yaml config/config.yaml
-# 編輯 config/config.yaml：在 gateways 填入節點位址，並刪除用不到的範例項目。
+# 編輯 config/config.yaml：在 gateways 底下把 home-gw 的 host 改成節點的 IP，
+# 並刪除 desk-gw（USB 連接的節點則反過來，保留 desk-gw、刪除 home-gw）。
 
 echo "MESH_NODE_MCP_TOKEN=$(openssl rand -hex 32)" > .env
 docker compose -f compose/compose.yaml --env-file .env up -d
-docker compose -f compose/compose.yaml logs -f
+docker compose -f compose/compose.yaml --env-file .env logs -f
 ```
 
-MCP 端點為 `http://<主機>:8080/mcp`。只檢查設定檔、不啟動服務：
+每個 `docker compose` 指令都要加 `--env-file .env`，少了它 Compose 會停在
+「required variable MESH_NODE_MCP_TOKEN is missing a value」。
+
+MCP 端點為 `http://<主機>:8080/mcp`，`<主機>` 是執行 Docker 的那台機器，`/mcp`
+對應 `config.yaml` 的 `server.path`。Client 要填的 token 就是 `.env` 裡的值
+（`cat .env`）。
+
+只檢查設定檔、不啟動服務：
 
 ```sh
 docker compose -f compose/compose.yaml --env-file .env run --rm mesh-node-mcp check-config
@@ -51,6 +59,13 @@ docker compose -f compose/compose.yaml --env-file .env run --rm mesh-node-mcp ch
 ```sh
 docker compose -f compose/compose.yaml --env-file .env pull
 docker compose -f compose/compose.yaml --env-file .env up -d
+```
+
+若拉取映像檔失敗（例如還沒有發布任何版本），可在本機用同樣的名稱建置，再執行一次
+`up -d`：
+
+```sh
+docker build -t ghcr.io/kent-liu/mesh-node-mcp:latest .
 ```
 
 設定檔從 `config/` 掛載，資料庫（訊息、稽核紀錄、執行期間新增的閘道節點）存放在
@@ -75,6 +90,10 @@ docker compose -f compose/compose.yaml --env-file .env up -d
   }
 }
 ```
+
+部分工具要等 mesh 上的回覆：`chat_wait` 最多 300 秒，`remote_*` 的寫入在預設值下
+最長約 390 秒。請把 client 的工具呼叫逾時調高，否則服務還在等待時 client 就先放棄了；
+時間怎麼算請見 [docs/deployment.zh-TW.md](docs/deployment.zh-TW.md)。
 
 服務本身只提供 HTTP。Agent 在其他機器上執行時，請透過 Tailscale 等 VPN 或具
 TLS 的反向代理連線，不要把 8080 port 直接開放到網際網路。

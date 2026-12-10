@@ -336,7 +336,7 @@ backups you no longer need with `config_backup_delete`. Back the volume up with
 the service stopped:
 
 ```sh
-docker compose -f compose/compose.yaml stop
+docker compose -f compose/compose.yaml --env-file .env stop
 docker run --rm -v mesh-node-mcp_mesh-node-mcp-data:/data -v "$PWD":/backup \
   busybox tar czf /backup/mesh-node-mcp-data.tgz -C /data .
 docker compose -f compose/compose.yaml --env-file .env start

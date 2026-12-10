@@ -277,7 +277,7 @@ channel 與 MQTT 金鑰），這個 volume 及其任何複本都要當成機密�
 備份請以 `config_backup_delete` 刪除。請在服務停止時備份 volume：
 
 ```sh
-docker compose -f compose/compose.yaml stop
+docker compose -f compose/compose.yaml --env-file .env stop
 docker run --rm -v mesh-node-mcp_mesh-node-mcp-data:/data -v "$PWD":/backup \
   busybox tar czf /backup/mesh-node-mcp-data.tgz -C /data .
 docker compose -f compose/compose.yaml --env-file .env start

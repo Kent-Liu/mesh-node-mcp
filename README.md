@@ -38,16 +38,22 @@ git clone https://github.com/Kent-Liu/mesh-node-mcp.git
 cd mesh-node-mcp
 
 cp config/config.example.yaml config/config.yaml
-# Edit config/config.yaml: set your node's address under `gateways` and remove
-# the example entries you do not need.
+# Edit config/config.yaml: under `gateways`, set `host` of `home-gw` to your
+# node's IP address and delete `desk-gw` (or the other way round for a USB node).
 
 echo "MESH_NODE_MCP_TOKEN=$(openssl rand -hex 32)" > .env
 docker compose -f compose/compose.yaml --env-file .env up -d
-docker compose -f compose/compose.yaml logs -f
+docker compose -f compose/compose.yaml --env-file .env logs -f
 ```
 
-The MCP endpoint is `http://<host>:8080/mcp`. Check the configuration without
-starting the service:
+Every `docker compose` command needs `--env-file .env`; without it Compose
+stops with "required variable MESH_NODE_MCP_TOKEN is missing a value".
+
+The MCP endpoint is `http://<host>:8080/mcp`, where `<host>` is the machine
+running Docker and `/mcp` is `server.path` in `config.yaml`. The token for the
+client is the value in `.env` (`cat .env`).
+
+Check the configuration without starting the service:
 
 ```sh
 docker compose -f compose/compose.yaml --env-file .env run --rm mesh-node-mcp check-config
@@ -58,6 +64,13 @@ Upgrade:
 ```sh
 docker compose -f compose/compose.yaml --env-file .env pull
 docker compose -f compose/compose.yaml --env-file .env up -d
+```
+
+If pulling the image fails, for example because no release has been published
+yet, build it locally under the same name and run `up -d` again:
+
+```sh
+docker build -t ghcr.io/kent-liu/mesh-node-mcp:latest .
 ```
 
 Configuration is mounted from `config/`, and the database (messages, audit
@@ -84,6 +97,11 @@ client; a common form is:
   }
 }
 ```
+
+Some tools wait for answers over the mesh: `chat_wait` up to 300 seconds and a
+`remote_*` write up to about 390 seconds at the defaults. Raise the client's
+tool call timeout accordingly, or it gives up while the service is still
+waiting; [docs/deployment.md](docs/deployment.md) explains the timings.
 
 The service speaks plain HTTP. When the agent runs on another machine, put it
 behind a VPN such as Tailscale or a reverse proxy with TLS rather than exposing
