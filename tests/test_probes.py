@@ -286,6 +286,30 @@ def test_a_job_probes_each_node_in_turn() -> None:
     assert actions == ["traceroute", "traceroute", "probe_start"]
 
 
+class _SlowStartAudit(AuditLog):
+    """Holds back the probe_start entry long enough for a queued job to get going."""
+
+    async def record(self, *, action: str, **kwargs: Any) -> None:
+        if action == "probe_start":
+            for _ in range(50):
+                await anyio.lowlevel.checkpoint()
+        await super().record(action=action, **kwargs)
+
+
+def test_a_job_is_audited_before_its_probes() -> None:
+    setup = Setup()
+    setup.jobs = ProbeJobService(
+        setup.caller,
+        StaticStatusSource(setup.statuses),
+        setup.fx.database,
+        setup.diagnostics,
+        _SlowStartAudit(setup.fx.database),
+    )
+    anyio.run(lambda: setup.run_job(operation="traceroute", nodes=["VB"], timeout_seconds=1))
+    actions = [row["action"] for row in setup.fx.database.run_sync(recent_audit)]
+    assert actions == ["traceroute", "probe_start"]
+
+
 def test_compact_status_leaves_out_routes_and_metrics() -> None:
     setup = Setup()
 

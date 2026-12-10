@@ -309,15 +309,21 @@ class ProbeJobService:
             await self._database.run(lambda conn: insert_probe_job(conn, record))
             job = _Job(record)
             self._running[gateway] = job
+        # Audit before queueing, so the job's own traceroute and telemetry
+        # entries never precede the probe_start that caused them. The job is
+        # queued even if the call is cancelled meanwhile, since it is already
+        # registered as the gateway's running job.
+        try:
+            await self._audit.record(
+                action="probe_start",
+                principal=principal,
+                gateway_id=gateway,
+                parameters=parameters,
+                outcome="success",
+                detail=f"job {record.id}, {len(targets)} nodes",
+            )
+        finally:
             self._send.send_nowait(job)
-        await self._audit.record(
-            action="probe_start",
-            principal=principal,
-            gateway_id=gateway,
-            parameters=parameters,
-            outcome="success",
-            detail=f"job {record.id}, {len(targets)} nodes",
-        )
         spacing = COOLDOWN_SECONDS[operation] + MARGIN_SECONDS
         return ProbeStartResult(
             job_id=record.id,
